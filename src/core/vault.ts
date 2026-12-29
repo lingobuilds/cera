@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { closeSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./lock.js";
@@ -8,7 +8,7 @@ const marker = "cera-vault.json";
 const prefix = "cera:v1:";
 
 function holdsCiphertext(home: string): boolean {
-  const start = Buffer.from('"' + prefix);
+  const start = '"' + prefix;
   const names = (dir: string) => {
     try { return readdirSync(path.join(home, dir)).filter(name => /\.(?:md|jsonl)$/.test(name)).map(name => path.join(dir, name)); }
     catch { return []; }
@@ -17,8 +17,9 @@ function holdsCiphertext(home: string): boolean {
     let fd: number | undefined;
     try {
       fd = openSync(path.join(home, name), "r");
-      const head = Buffer.alloc(start.length);
-      return readSync(fd, head, 0, head.length, 0) === head.length && head.equals(start);
+      const head = Buffer.alloc(256);
+      const length = readSync(fd, head, 0, head.length, 0);
+      return head.toString("utf8", 0, length).trimStart().startsWith(start);
     } catch {
       return false;
     } finally {
@@ -28,7 +29,7 @@ function holdsCiphertext(home: string): boolean {
 }
 
 export class Vault {
-  private constructor(private readonly key?: Buffer) {}
+  private constructor(private readonly home: string, private readonly key?: Buffer) {}
 
   static open(home: string, keyFile?: string) {
     let check: string;
@@ -39,12 +40,12 @@ export class Vault {
       if (keyFile) throw new Error("CERA_KEY_FILE requires an encrypted CERA_HOME.");
       // Without the marker an encrypted home looks like a plain one, and new notes would be stored readable.
       if (holdsCiphertext(home)) throw new Error(`Encrypted home without ${marker}. Restore that file from a backup. Nothing was changed.`);
-      return new Vault();
+      return new Vault(home);
     }
     if (!keyFile) throw new Error("Encrypted home requires CERA_KEY_FILE.");
     const key = readFileSync(keyFile);
     if (key.length !== 32) throw new Error("Invalid Cera key file.");
-    const vault = new Vault(key);
+    const vault = new Vault(home, key);
     if (vault.decode(marker, check) !== "Cera vault v1") throw new Error("Invalid vault marker.");
     return vault;
   }
@@ -56,7 +57,7 @@ export class Vault {
       await file.writeFile(key);
       await file.sync();
     } finally { await file.close(); }
-    const vault = new Vault(key);
+    const vault = new Vault(home, key);
     await vault.mark(home);
     Vault.open(home, keyFile);
   }
@@ -68,7 +69,11 @@ export class Vault {
   get encrypted() { return !!this.key; }
 
   encode(label: string, source: string) {
-    if (!this.key) return source;
+    if (!this.key) {
+      // Another process may have encrypted this home since it was opened.
+      if (existsSync(path.join(this.home, marker))) throw new Error("This home is encrypted now. Restart Cera with CERA_KEY_FILE.");
+      return source;
+    }
     const nonce = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", this.key, nonce);
     cipher.setAAD(Buffer.from(label));

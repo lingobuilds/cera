@@ -677,8 +677,9 @@ function renderSearch(query, page = 1, previous = []) {
   })));
   searchTimer = setTimeout(async () => {
     try {
-      const { hits, hasMore } = await api("/api/search?q=" + encodeURIComponent(query.trim()) + "&page=" + page);
+      const { hits, hasMore, unreadable } = await api("/api/search?q=" + encodeURIComponent(query.trim()) + "&page=" + page);
       if (req !== searchGeneration) return;
+      if (page === 1 && unreadable.length) toast(`Not searched, unreadable: ${unreadable.map(u => u.id).join(", ")}`);
       const combined = previous.concat(hits);
       showResults(q, combined, hasMore ? () => renderSearch(query, page + 1, combined) : null);
       if (previous.length && hits.length) list.children[previous.length]?.focus();

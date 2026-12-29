@@ -61,6 +61,8 @@ test("the console names damaged tablets and lets the server pick the ID", async 
   await fs.writeFile(path.join(store.rootDir, "tablets", slugify("Ağrı") + ".md"), "");
   const state = await (await fetch(ui.url + "/api/state", { headers: ui.headers })).json();
   assert.deepEqual(state.tablets.map((x: { id: string }) => x.id), [slugify("Çağrı")]);
+  const search = await (await fetch(ui.url + "/api/search?q=not", { headers: ui.headers })).json();
+  assert.deepEqual(search.unreadable.map((x: { id: string }) => x.id), [slugify("Ağrı")]);
   assert.deepEqual(state.unreadable.map((x: { id: string }) => x.id), [slugify("Ağrı")]);
   assert.doesNotMatch(await fs.readFile(path.join(ROOT, "public/app.js"), "utf8"), /function slugify/);
 });

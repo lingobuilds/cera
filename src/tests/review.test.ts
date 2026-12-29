@@ -68,3 +68,13 @@ test("a different name does not reach an old tablet through letter case", async 
   await assert.rejects(store.saveEntry({ tablet: "Deme", text: "x" }), /belongs to "Ödeme"/);
   await store.saveEntry({ tablet: "deme", text: "tam kimlik çalışır" });
 });
+
+test("a dash is not a match for every note, and a route keeps its direction", async t => {
+  const store = new CeraStore(await temp(t));
+  await store.saveEntry({ tablet: "demo", text: "use -- to separate" });
+  for (let i = 0; i < 5; i++) await store.saveEntry({ tablet: "demo", text: `plain ${i}` });
+  assert.deepEqual((await store.searchMemory("--")).hits.filter(h => h.source === "entry").map(h => h.text), ["use -- to separate"]);
+  await store.addHandoff({ tablet: "demo", from: "claude", to: "codex", task: "wanted" });
+  for (let i = 0; i < 2; i++) await store.addHandoff({ tablet: "demo", from: "codex", to: "claude", task: `reverse ${i}` });
+  assert.match((await store.searchMemory("claude->codex")).hits[0].text, /wanted/);
+});

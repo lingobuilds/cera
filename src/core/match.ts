@@ -95,7 +95,9 @@ export function createScorer(
     const concepts = related?.(words) ?? 0;
     if (!matched && !concepts) {
       const names = normalizeForSearch(labels).split(/->|[^a-z0-9_-]+/);
-      return active.length && active.every(term => names.some(name => name.startsWith(term.replace(/-+$/, "")))) ? 1 : 0;
+      const wanted = active.map(term => term.replace(/^-+|-+$/g, "")).filter(Boolean);
+      if (!wanted.length || !wanted.every(term => names.some(name => name.startsWith(term)))) return 0;
+      return normalizeForSearch(labels).includes(query) ? 2 : 1; // "claude->codex" is not "codex->claude".
     }
     if (query.length >= 3 && norm.includes(query)) score += 8;
     score += concepts * 1.4;

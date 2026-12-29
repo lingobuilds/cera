@@ -274,18 +274,29 @@ test("a save still recording its usage cannot restore deleted text", async t => 
   assert.doesNotMatch(await fs.readFile(store.activityPath, "utf8"), /topsecret/);
 });
 
-test("a deletion that fails halfway is reported and can be repeated", async t => {
+test("a deletion that fails leaves everything, or can be repeated", async t => {
   const store = new CeraStore(await tempDir(t));
   const first = await store.saveEntry({ tablet: "gone", text: "archived secret" });
   await store.saveEntry({ tablet: "gone", text: "active", resolveIds: [first.entry.id] });
-  const unlink = fs.unlink;
-  const failure = t.mock.method(fs, "unlink", async (file: string) => {
-    if (file.endsWith("gone.jsonl")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
-    return unlink(file);
-  });
+  const busy = (method: "rename" | "unlink", matches: (file: string) => boolean) => {
+    const original = fs[method] as (...args: string[]) => Promise<void>;
+    return t.mock.method(fs, method, async (...args: string[]) => {
+      if (matches(args[0])) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return original(...args);
+    });
+  };
+  let failure = busy("rename", file => file.endsWith("gone.md"));
+  await assert.rejects(store.deleteTablet("gone"), /busy/);
+  failure.mock.restore();
+  assert.deepEqual((await store.readArchive("gone")).map(e => e.text), ["archived secret"]);
+  assert.equal((await store.getTablet("gone"))?.entries.length, 1);
+
+  failure = busy("unlink", file => /gone\.jsonl.*tmp$/.test(file));
   await assert.rejects(store.deleteTablet("gone"), /busy/);
   failure.mock.restore();
   assert.equal(await store.deleteTablet("gone"), true);
+  assert.deepEqual(await fs.readdir(store.archiveDir), []);
+  assert.equal(await store.deleteTablet("gone"), false);
   // A new tablet with the same name must not inherit the deleted archive.
   assert.equal((await store.saveEntry({ tablet: "gone", text: "new" })).tablet.archivedCount, 0);
 });
@@ -383,4 +394,57 @@ test("a task for claude reaches the linked Claude Code session", async t => {
   assert.doesNotMatch((await store.getMap({ agent: "cursor" })).wire, /finish it/);
   await assert.rejects(store.completeHandoff({ tablet: "demo", handoffId: handoff.id, agent: "cursor" }), /assigned to claude/);
   assert.equal((await store.completeHandoff({ tablet: "demo", handoffId: handoff.id, agent: "claude-code" }))?.handoffs[0].status, "done");
+});
+
+test("an old tablet with the exact title wins over another project's plain name", async t => {
+  const store = new CeraStore(await tempDir(t));
+  await store.saveEntry({ tablet: "i-stanbul", title: "İstanbul", text: "old" });
+  await store.saveEntry({ tablet: "istanbul", text: "unrelated" });
+  assert.equal((await store.saveEntry({ tablet: "İstanbul", text: "more" })).tablet.id, "i-stanbul");
+  await assert.rejects(store.saveEntry({ tablet: "İSTANBUL", text: "x" }), /i-stanbul.*istanbul/);
+  assert.equal((await store.getTablet("istanbul"))?.rev, 1);
+});
+
+test("a tablet that changes hands before the lock is not written to", async t => {
+  const store = new CeraStore(await tempDir(t));
+  await store.saveEntry({ tablet: "a-r", title: "Çağrı", text: "old" });
+  const inner = store as unknown as { resolveSlug(...args: unknown[]): Promise<string> };
+  const resolve = inner.resolveSlug.bind(store);
+  inner.resolveSlug = async (...args) => {
+    const slug = await resolve(...args);
+    inner.resolveSlug = resolve;
+    await store.deleteTablet("a-r");
+    await store.saveEntry({ tablet: "a-r", title: "Ağrı", text: "other project" });
+    return slug;
+  };
+  await assert.rejects(store.saveEntry({ tablet: "Çağrı", text: "mine" }), /try again/);
+  assert.deepEqual((await store.getTablet("a-r"))?.entries.map(e => e.text), ["other project"]);
+});
+
+test("a tablet that cannot be read for a moment keeps its slot", async t => {
+  const store = new CeraStore(await tempDir(t));
+  await store.saveEntry({ tablet: "first", text: "x" });
+  const original = fs.readFile;
+  const failure = t.mock.method(fs, "readFile", async (...args: Parameters<typeof original>) => {
+    if (String(args[0]).endsWith("first.md")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return original(...args);
+  });
+  await assert.rejects(store.saveEntry({ tablet: "second", text: "y" }), /busy/);
+  failure.mock.restore();
+  assert.equal((await store.saveEntry({ tablet: "second", text: "y" })).tablet.slot, 2);
+});
+
+test("a store opened before its home was encrypted cannot write plain text", async t => {
+  const dir = await tempDir(t);
+  const [plain, vault, key] = ["plain", "vault", "key"].map(name => path.join(dir, name));
+  const early = new CeraStore(vault, undefined);
+  const source = new CeraStore(plain, undefined);
+  await source.saveEntry({ tablet: "demo", text: "x" });
+  await source.backup(vault, false, key);
+  await assert.rejects(early.saveEntry({ tablet: "late", text: "secret" }), /encrypted/i);
+  assert.deepEqual(await fs.readdir(path.join(vault, "tablets")), ["demo.md"]);
+  const file = path.join(vault, "tablets", "demo.md");
+  await fs.writeFile(file, " " + await fs.readFile(file, "utf8"));
+  await fs.unlink(path.join(vault, "cera-vault.json"));
+  assert.throws(() => new CeraStore(vault, undefined), /Encrypted home without/);
 });

@@ -144,14 +144,28 @@ export class CeraStore {
     if (current && !fits(current.title) && formerSlugs(current.title).lossy === slug) {
       throw new Error(`Tablet ${slug} belongs to "${current.title}". Use that exact ID or choose another name.`);
     }
-    if (current !== null || !lossy || lossy === slug) return slug;
+    if (!lossy || lossy === slug) return slug;
     const old = await find(lossy);
+    if (current !== null) {
+      if (!old || !fits(old.title)) return slug;
+      if (old.title.trim() === name.trim()) return lossy;
+      // Both can claim the name. Guessing could write into the other project.
+      throw new Error(`"${name}" matches both ${lossy} and ${slug}. Use the exact ID.`);
+    }
     if (old === null) return slug;
     if (old && fits(old.title)) return lossy;
     if (old && old.title !== lossy) return slug; // Titled for something else.
     if (!creates) throw new Error(`No tablet ${slug}. An older version may have stored "${name}" as ${lossy}: use that exact ID to read it.`);
     hint.older = lossy;
     return slug;
+  }
+
+  /** Under the tablet lock: the tablet may have been replaced since its name was resolved to an old ID. */
+  private confirmSlug(name: string, slug: string, tablet: Tablet | null): void {
+    if (name.trim() === slug || slug === slugify(name) || slug === formerSlugs(name).hashed) return;
+    if (!tablet || slugify(tablet.title) !== slugify(name)) {
+      throw new Error(`Tablet ${slug} changed while "${name}" was being looked up. Nothing was written, try again.`);
+    }
   }
 
   private tabletPath(id: string): string {
@@ -389,7 +403,10 @@ export class CeraStore {
       for await (const id of this.tabletIds()) {
         if (id === tablet.id) continue;
         // A damaged tablet cannot claim a slot, and must not block every new tablet.
-        const other = await this.readTablet(id, true).catch(() => null);
+        const other = await this.readTablet(id, true).catch((error: NodeJS.ErrnoException) => {
+          if (error.code) throw error; // Busy or locked, not damaged: its slot is unknown for now.
+          return null;
+        });
         if (other && !other.sealed && other.slot !== null) used.add(other.slot);
       }
       if (requested === "auto") {
@@ -592,7 +609,7 @@ export class CeraStore {
       tokensSaved,
     });
 
-    return { query: rawQuery, hits: top, hasMore, wire, tokensSent, tokensSaved };
+    return { query: rawQuery, hits: top, hasMore, unreadable, wire, tokensSent, tokensSaved };
   }
 
   async getMap(opts: { agent?: string; includeCold?: boolean; query?: string; page?: number } = {}): Promise<{
@@ -798,6 +815,7 @@ export class CeraStore {
       await this.ensureDirs();
       const now = new Date().toISOString();
       const existing = await this.readTablet(slug);
+      this.confirmSlug(params.tablet, slug, existing);
       if (params.requireOpen && !existing) throw new Error("Tablet no longer exists.");
       if (params.requireOpen && existing?.sealed) throw new Error("Unseal this tablet before writing.");
       if (existing && params.createOnly) throw new Error("This tablet ID already exists. Choose another title.");
@@ -925,6 +943,7 @@ export class CeraStore {
       await this.ensureDirs();
       const now = new Date().toISOString();
       const existing = await this.readTablet(slug);
+      this.confirmSlug(params.tablet, slug, existing);
       if (params.requireOpen && !existing) throw new Error("Tablet no longer exists.");
       if (params.requireOpen && existing?.sealed) throw new Error("Unseal this tablet before writing.");
       const tablet: Tablet = existing ?? {
@@ -1136,29 +1155,36 @@ export class CeraStore {
         await redactActivity(log, slug, DELETED_DETAIL, this.vault);
       }
     });
-    const remove = async () => {
-      const file = this.tabletPath(slug);
-      const exists = opts.damaged ? await fs.stat(file).catch(() => null) : await this.readTablet(slug);
-      if (!exists) {
-        // An earlier deletion may have stopped before the log was cleaned.
-        await forget();
-        return false;
-      }
-      // The tablet goes last, so a failed deletion can be repeated and no archive outlives its tablet.
-      const leftover = new RegExp(`^${slug}\\.(?:md|jsonl\\.pending|v1\\.idx)\\.\\d+\\.[a-f0-9]{8}\\.tmp$`);
-      for (const dir of [this.archiveDir, this.tabletsDir, path.dirname(this.indexPath(slug))]) {
-        const names = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-          return [];
-        });
-        for (const name of names) if (leftover.test(name)) await fs.rm(path.join(dir, name), { force: true });
-      }
-      for (const target of [this.indexPath(slug), this.archivePath(slug) + ".pending", this.archivePath(slug), file]) {
-        await fs.unlink(target).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        });
+    const file = this.tabletPath(slug), archive = this.archivePath(slug), index = this.indexPath(slug);
+    const missingIsFine = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; };
+    /** Removes what this or an interrupted deletion or write left behind. */
+    const clean = async () => {
+      let found = false;
+      const leftover = new RegExp(`^${slug}\\.(?:md|jsonl|jsonl\\.pending|v1\\.idx)\\.\\d+\\.[a-f0-9]{8}\\.tmp$`);
+      for (const dir of [this.archiveDir, this.tabletsDir, path.dirname(index)]) {
+        for (const name of await fs.readdir(dir).catch(missingIsFine) ?? []) {
+          if (!leftover.test(name)) continue;
+          await fs.unlink(path.join(dir, name)).catch(missingIsFine);
+          found = true;
+        }
       }
       await forget();
+      return found;
+    };
+    const remove = async () => {
+      const exists = opts.damaged ? await fs.stat(file).catch(() => null) : await this.readTablet(slug);
+      // An earlier deletion may have stopped halfway.
+      if (!exists) return clean();
+      const suffix = `.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      const hadArchive = await fs.rename(archive, archive + suffix).then(() => true, missingIsFine);
+      try {
+        await fs.rename(file, file + suffix); // From here on the tablet is gone.
+      } catch (error) {
+        if (hadArchive) await fs.rename(archive + suffix, archive);
+        throw error;
+      }
+      for (const target of [index, archive + ".pending"]) await fs.unlink(target).catch(missingIsFine);
+      await clean();
       return true;
     };
     // Recovery of an interrupted write needs a readable tablet, so a damaged one skips it.

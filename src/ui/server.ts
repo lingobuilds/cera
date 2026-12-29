@@ -259,8 +259,8 @@ export async function startUiServer(opts: {
         const query = urlObj.searchParams.get("q")?.trim();
         if (!query) throw new Error("Missing search query.");
         const page = Number(urlObj.searchParams.get("page") ?? 1);
-        const { hits, hasMore } = await opts.store.searchMemory(query, { page, limit: 20, recordUsage: false });
-        return sendJson(res, 200, { hits, hasMore });
+        const { hits, hasMore, unreadable } = await opts.store.searchMemory(query, { page, limit: 20, recordUsage: false });
+        return sendJson(res, 200, { hits, hasMore, unreadable });
       }
 
       if (method === "GET" && pathname === "/api/state") {
