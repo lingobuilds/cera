@@ -926,3 +926,13 @@ test("a pending next step survives a burst of decisions and can still be finishe
   assert.equal(view.entries.length + view.archivedCount, 12);
   assert.equal((await store.readArchive(tablet)).filter(e => e.id === entry.id).length, 1);
 });
+
+test("long tasks survive a restart and oversize tasks fail explicitly", async t => {
+  const dir = await makeTempDir("cera-tasks-");
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new CeraStore(dir);
+  const input = { tablet: "demo", from: "a", to: "b", task: "x".repeat(500) + " end" };
+  await store.addHandoff(input);
+  assert.equal((await new CeraStore(dir).getTablet("demo"))?.handoffs[0].task, input.task);
+  await assert.rejects(store.addHandoff({ ...input, task: "x".repeat(4097) }), /4096/);
+});

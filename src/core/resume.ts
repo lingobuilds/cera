@@ -12,7 +12,7 @@ export function recentProfile(profile: TabletView | null): string {
 }
 
 function taskLine(h: Handoff) {
-  return `#${h.id} ${taskRoute(h)}: ${h.task}`;
+  return `#${h.id} ${taskRoute(h)}: ${clampText(h.task, 220)}`;
 }
 
 function brief({ tablet: t, profile }: ResumeState, agent: string) {

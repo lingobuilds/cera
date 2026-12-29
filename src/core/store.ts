@@ -24,7 +24,6 @@ import {
   entryPreview,
   estimateTokens,
   isEntryKind,
-  MAX_ENTRY_CHARS,
   MAX_SUMMARY_CHARS,
   MAX_TABLET_ACTIVE_CHARS,
   measureEntriesChars,
@@ -770,7 +769,8 @@ export class CeraStore {
     const slug = slugify(params.tablet);
     const from = agentName(params.from || "agent");
     const to = agentName(params.to || "any");
-    const task = clampText(params.task, MAX_ENTRY_CHARS);
+    const task = params.task.trim().replace(/\s+/g, " ");
+    if (task.length > 4096) throw new Error("Task exceeds 4096 characters. Split it into smaller tasks.");
     if (!task) throw new Error("Handoff task cannot be empty.");
 
     const out = await this.withTabletLock(slug, async () => {

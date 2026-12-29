@@ -12,7 +12,7 @@ export function noteDigest(entries: TabletEntry[]) {
 /** Active notes and summary budget. Headers, tasks and archive are extra. */
 export const MAX_TABLET_ACTIVE_CHARS = 1600;
 export const MAX_SUMMARY_CHARS = 120;
-/** Preview budget for notes. Handoff tasks retain their existing length limit. */
+/** Preview budget for notes. Full task text is available through the task list. */
 export const MAX_ENTRY_CHARS = 220;
 
 /**
@@ -328,7 +328,7 @@ export function renderMapWire(
     for (const h of t.handoffs) {
       if (h.status !== "open") continue;
       if (!addressedTo(h, opts.forAgent)) continue;
-      tasks.push(`- [${t.id}#${h.id}] ${taskRoute(h)}: ${h.task}`);
+      tasks.push(`- [${t.id}#${h.id}] ${taskRoute(h)}: ${entryPreview(h.task)}`);
     }
   }
   const summaries = projects.map(t => {
@@ -400,7 +400,7 @@ export function renderTabletWire(
     lines.push("OPEN HANDOFFS:");
     let used = 0;
     for (const [i, h] of openHandoffs.entries()) {
-      const line = `- [${h.id}] ${taskRoute(h)}: ${h.task}`;
+      const line = `- [${h.id}] ${taskRoute(h)}: ${opts.allTasks ? h.task : entryPreview(h.task)}`;
       if (!opts.allTasks && i && used + line.length > 320) {
         lines.push(`+${openHandoffs.length - i} more: cera_handoff(tablet) lists all`);
         break;

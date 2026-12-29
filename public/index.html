@@ -415,7 +415,7 @@
           <form class="ts-composer" id="handoffForm">
             <div class="ts-input-row">
               <select id="handoffTo" class="comp-select" aria-label="Assign to agent"></select>
-              <textarea id="handoffInput" rows="2" maxlength="220" aria-label="Assign task" placeholder="Task for agent…" required></textarea>
+              <textarea id="handoffInput" rows="2" maxlength="4096" aria-label="Assign task" placeholder="Task for agent…" required></textarea>
               <button type="submit" class="btn-obsidian sm">Save task</button>
             </div>
           </form>
@@ -480,7 +480,7 @@
         </div>
         <div class="field">
           <label class="field-label" for="assignText">Task</label>
-          <textarea id="assignText" class="field-input" rows="3" maxlength="220" placeholder="What should the agent do next?" required></textarea>
+          <textarea id="assignText" class="field-input" rows="3" maxlength="4096" placeholder="What should the agent do next?" required></textarea>
         </div>
         <div class="ms-foot">
           <button type="button" class="btn-ghost" data-close-modal>Cancel</button>
