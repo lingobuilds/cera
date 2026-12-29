@@ -209,12 +209,46 @@ export class CeraStore {
     }
   }
 
-  private async snapshot(id: string, limit: number, listing = false) {
+  // Reuse verified archives within one process. File identity and change time
+  // cover replacement and same-length edits by other writers.
+  private readonly archiveCache = new Map<string, { stamp: string; bytes: number; rows: TabletEntry[] }>();
+
+  private async cachedArchive(id: string): Promise<TabletEntry[]> {
+    const file = this.archivePath(id);
+    const stat = await fs.stat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    const previous = this.archiveCache.get(id);
+    this.archiveCache.delete(id);
+    if (!stat) return [];
+    const stamp = [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    if (previous?.stamp === stamp) {
+      this.archiveCache.set(id, previous);
+      return previous.rows;
+    }
+    const rows = await readAllArchive<TabletEntry>(file);
+    const bytes = Number(stat.size);
+    const budget = 16 * 1024 * 1024;
+    if (bytes <= budget && rows.length) {
+      let used = bytes;
+      for (const entry of this.archiveCache.values()) used += entry.bytes;
+      for (const [key, entry] of this.archiveCache) {
+        if (used <= budget && this.archiveCache.size < 64) break;
+        used -= entry.bytes;
+        this.archiveCache.delete(key);
+      }
+      this.archiveCache.set(id, { stamp, bytes, rows });
+    }
+    return rows;
+  }
+
+  private async snapshot(id: string, limit: number, listing = false, reuse = false) {
     return this.withTabletLock(id, async () => {
       const tablet = await this.readTablet(id, listing);
       if (!tablet) return null;
       const archive = limit === Infinity
-        ? await readAllArchive<TabletEntry>(this.archivePath(id))
+        ? reuse ? await this.cachedArchive(id) : await readAllArchive<TabletEntry>(this.archivePath(id))
         : await readTail<TabletEntry>(this.archivePath(id), limit);
       return { tablet: await this.toView(tablet), archive };
     });
@@ -343,7 +377,7 @@ export class CeraStore {
     let hits: SearchHit[] = [];
     for await (const id of scope ? [scope] : this.tabletIds()) {
       if (reference && reference[1] !== id) continue;
-      const item = await this.snapshot(id, Infinity, true);
+      const item = await this.snapshot(id, Infinity, true, true);
       if (!item) continue;
       const { tablet: t, archive: archived } = item;
       tablets.push(t);
@@ -517,7 +551,7 @@ export class CeraStore {
     if (!ids.length || ids.length > 128 || ids.some(ref => !/^(?:[a-f0-9]{6}|[a-f0-9]{12})$/.test(ref))) {
       throw new Error("Expected 1–128 note IDs.");
     }
-    const data = await this.snapshot(slug, Infinity);
+    const data = await this.snapshot(slug, Infinity, false, true);
     if (!data) {
       this.batches.delete(key);
       throw new Error("Tablet not found.");

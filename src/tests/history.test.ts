@@ -231,3 +231,17 @@ test("backup and restore preserve archives, reject overwrites and report damage"
   await fs.appendFile(path.join(copy.archiveDir, "demo.jsonl"), "broken");
   await assert.rejects(copy.backup(path.join(dir, "other"), true), /Invalid JSON/);
 });
+
+test("cached searches detect same-size edits and other writers", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-cache-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new CeraStore(dir);
+  const a = await store.saveEntry({ tablet: "demo", text: "winter" });
+  const b = await store.saveEntry({ tablet: "demo", text: "summer", resolveIds: [a.entry.id] });
+  assert.equal((await store.searchMemory("winter")).hits[0].source, "archive");
+  await new CeraStore(dir).saveEntry({ tablet: "demo", text: "fall", resolveIds: [b.entry.id] });
+  assert.equal((await store.searchMemory("summer")).hits[0].source, "archive");
+  const file = path.join(store.archiveDir, "demo.jsonl");
+  await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("summer", "spring"));
+  await assert.rejects(store.searchMemory("spring"), /integrity/);
+});
