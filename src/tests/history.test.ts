@@ -23,7 +23,8 @@ test("invalid IDs never address general and long IDs round-trip through the file
   assert.equal((await store.getTablet(id))?.entries[0].text, "long");
   const file = path.join(store.tabletsDir, id + ".md");
   const raw = await fs.readFile(file, "utf8");
-  await fs.writeFile(file, raw.replace(`"id": "${id}"`, `"id": "${id}-"`));
+  // Simulate a legacy file written before full-file checksums.
+  await fs.writeFile(file, raw.replace(/  "fileDigest": "[a-f0-9]+",\n/, "").replace(`"id": "${id}"`, `"id": "${id}-"`));
   assert.equal((await store.getTablet(id))?.id, id);
   assert.equal((await store.listTablets()).length, 2);
 });
@@ -172,7 +173,7 @@ test("unrelated Markdown, damaged rows and truncated tablets cannot be silently 
   await fs.writeFile(file, "\uFEFF" + md);
   assert.equal((await store.getTablet("demo"))?.title, "Two lines");
   for (const raw of ["", "# Personal note", md.split("## Handoffs")[0],
-    md.replace("|fact|", "|unknown|"), md.replace("a->b", "a b")]) {
+    md.replace("Two lines", "Changed"), md.replace("check", "other"), md.replace("|fact|", "|unknown|"), md.replace("a->b", "a b")]) {
     await fs.writeFile(file, raw);
     await assert.rejects(store.openTablet("demo"), /demo/);
     await assert.rejects(store.saveEntry({ tablet: "demo", text: "add" }), /demo/);

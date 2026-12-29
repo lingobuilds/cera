@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { EntryKind, Handoff, SearchHit, Tablet, TabletEntry, TabletView } from "./types.js";
 
+export function contentDigest(content: string) {
+  return createHash("sha256").update(content.replace(/\r\n/g, "\n")).digest("hex");
+}
+
 export function noteDigest(entries: TabletEntry[]) {
   return createHash("sha256").update(JSON.stringify(entries.map(e => [e.id, e.text]))).digest("base64");
 }
@@ -126,6 +130,7 @@ export function serializeTabletMarkdown(tablet: Tablet): string {
     sealed: tablet.sealed,
     rev: tablet.rev,
     entryRevs: Object.fromEntries(tablet.entries.map((entry) => [entry.id, entry.rev])),
+    fileDigest: "",
     noteDigest: noteDigest(tablet.entries),
     ...(encoded.size && { jsonEntries: [...encoded] }),
     taskProgress: Object.fromEntries(tablet.handoffs.filter(h => h.progress).map(h => [h.id, h.progress])),
@@ -170,6 +175,9 @@ export function serializeTabletMarkdown(tablet: Tablet): string {
   }
 
   lines.push("");
+  const raw = lines.join("\n");
+  meta.fileDigest = contentDigest(raw);
+  lines[1] = JSON.stringify(meta, null, 2);
   return lines.join("\n");
 }
 
@@ -191,6 +199,10 @@ export function parseTabletMarkdown(raw: string, fallbackId: string): Tablet {
     throw new Error(`Incomplete metadata for tablet ${fallbackId}`);
   }
 
+  if (meta.fileDigest !== undefined &&
+      meta.fileDigest !== contentDigest(raw.replace(/"fileDigest": "[a-f0-9]{64}"/, '"fileDigest": ""'))) {
+    throw new Error("Tablet integrity check failed for " + fallbackId + ". File left unchanged.");
+  }
   const now = new Date().toISOString();
   const entries: TabletEntry[] = [];
   const handoffs: Handoff[] = [];

@@ -1,9 +1,14 @@
 import fs from "node:fs/promises";
 import type { TabletEntry } from "./types.js";
 import { syncParent, writeFileAtomic } from "./lock.js";
-import { noteDigest } from "./format.js";
+import { contentDigest, noteDigest } from "./format.js";
 
 function verifyRow<T>(row: T): T {
+  if (row && typeof row === "object" && "rowDigest" in row) {
+    const digest = row.rowDigest;
+    Reflect.deleteProperty(row, "rowDigest");
+    if (digest !== contentDigest(JSON.stringify(row))) throw new Error("Archive row integrity check failed.");
+  }
   if (row && typeof row === "object" && "noteDigest" in row) {
     if (row.noteDigest !== noteDigest([row as unknown as TabletEntry])) {
       throw new Error("Archive note integrity check failed.");
@@ -45,7 +50,10 @@ export async function persistOverflow(
   const missing = entries.filter(e => !tail.some(old =>
     old?.id === e.id && old.at === e.at && old.agent === e.agent && old.text === e.text && old.kind === e.kind
   ));
-  await appendRows(file, missing.map(e => ({ ...e, noteDigest: noteDigest([e]) })), targetRev, revisions);
+  await appendRows(file, missing.map(e => {
+    const row = { ...e, noteDigest: noteDigest([e]) };
+    return { ...row, rowDigest: contentDigest(JSON.stringify(row)) };
+  }), targetRev, revisions);
   await commit();
   // A failed cleanup must not turn a committed write into a retry.
   if (missing.length) await fs.unlink(file + ".pending").catch(() => {});
@@ -110,7 +118,7 @@ export async function readTail<T>(file: string, limit: number): Promise<T[]> {
           try {
             result.push(JSON.parse(line) as T);
           } catch {
-            // An incomplete final record must not hide earlier complete records.
+            console.warn("Skipped invalid JSON record in " + file + " at byte " + (start + newline + 1));
           }
         }
         right = newline;
@@ -124,7 +132,7 @@ export async function readTail<T>(file: string, limit: number): Promise<T[]> {
   }
 }
 
-export async function readAllArchive<T>(file: string): Promise<T[]> {
+export async function readAllArchive<T>(file: string, strict = false): Promise<T[]> {
   const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return null;
@@ -138,7 +146,9 @@ export async function readAllArchive<T>(file: string): Promise<T[]> {
       try {
         rows.push(JSON.parse(trimmed) as T);
       } catch {
-        // Skip incomplete rows just as readTail does.
+        const message = "Invalid JSON record in " + file;
+        if (strict) throw new Error(message);
+        console.warn(message);
       }
     }
   } finally {
@@ -165,7 +175,7 @@ export class ArchiveCounts {
             JSON.parse(line);
             count++;
           } catch {
-            // Skip incomplete rows just as readTail does.
+            console.warn("Skipped invalid JSON record in " + file);
           }
         }
       } finally {
