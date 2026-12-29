@@ -1,7 +1,13 @@
+import type { Vault } from "./vault.js";
+import path from "node:path";
 import fs from "node:fs/promises";
 import type { TabletEntry } from "./types.js";
 import { syncParent, writeFileAtomic } from "./lock.js";
 import { contentDigest, noteDigest } from "./format.js";
+
+function rowLabel(file: string) {
+  return "row/" + path.basename(file).replace(/\.previous$/, "");
+}
 
 function verifyRow<T>(row: T): T {
   if (row && typeof row === "object" && "rowDigest" in row) {
@@ -19,7 +25,7 @@ function verifyRow<T>(row: T): T {
 }
 
 // Caller holds the matching lock. Never join a new row to a valid or torn final line.
-export async function appendRows(file: string, rows: unknown[], targetRev?: number, revisions = 1): Promise<void> {
+export async function appendRows(file: string, rows: unknown[], targetRev?: number, revisions = 1, vault?: Vault): Promise<void> {
   if (!rows.length) return;
   const handle = await fs.open(file, "a+", 0o600);
   try {
@@ -28,7 +34,7 @@ export async function appendRows(file: string, rows: unknown[], targetRev?: numb
     if (size) await handle.read(last, 0, 1, size - 1);
     const separator = size && last[0] !== 10 ? "\n" : "";
     // Node's readLines also splits on these Unicode separators inside JSON strings.
-    const data = separator + rows.map(row => JSON.stringify(row)).join("\n")
+    const data = separator + rows.map(row => vault ? vault.encode(rowLabel(file), JSON.stringify(row)) : JSON.stringify(row)).join("\n")
       .replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029") + "\n";
     if (targetRev !== undefined) {
       await writeFileAtomic(file + ".pending", JSON.stringify({ size, data, targetRev, revisions }));
@@ -43,17 +49,17 @@ export async function appendRows(file: string, rows: unknown[], targetRev?: numb
 
 // The atomic Markdown rename is the commit point. The tablet lock covers both files.
 export async function persistOverflow(
-  file: string, entries: TabletEntry[], targetRev: number, commit: () => Promise<void>, revisions = 1
+  file: string, entries: TabletEntry[], targetRev: number, commit: () => Promise<void>, revisions = 1, vault?: Vault
 ): Promise<void> {
   // A previous process may have appended the batch but stopped before the Markdown rename.
-  const tail = await readTail<TabletEntry>(file, entries.length);
+  const tail = await readTail<TabletEntry>(file, entries.length, vault);
   const missing = entries.filter(e => !tail.some(old =>
     old?.id === e.id && old.at === e.at && old.agent === e.agent && old.text === e.text && old.kind === e.kind
   ));
   await appendRows(file, missing.map(e => {
     const row = { ...e, noteDigest: noteDigest([e]) };
     return { ...row, rowDigest: contentDigest(JSON.stringify(row)) };
-  }), targetRev, revisions);
+  }), targetRev, revisions, vault);
   await commit();
   // A failed cleanup must not turn a committed write into a retry.
   if (missing.length) await fs.unlink(file + ".pending").catch(() => {});
@@ -93,7 +99,7 @@ export async function recoverOverflow(file: string, currentRev: () => Promise<nu
 }
 
 // Decode complete lines only. A chunk boundary can split a UTF-8 character.
-export async function readTail<T>(file: string, limit: number): Promise<T[]> {
+export async function readTail<T>(file: string, limit: number, vault?: Vault): Promise<T[]> {
   if (limit <= 0) return [];
   const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -115,8 +121,9 @@ export async function readTail<T>(file: string, limit: number): Promise<T[]> {
         if (newline < 0 && start > 0) break;
         const line = data.toString("utf8", newline + 1, right).trim();
         if (line) {
+          const decoded = vault ? vault.decode(rowLabel(file), line) : line;
           try {
-            result.push(JSON.parse(line) as T);
+            result.push(JSON.parse(decoded) as T);
           } catch {
             console.warn("Skipped invalid JSON record in " + file + " at byte " + (start + newline + 1));
           }
@@ -132,7 +139,7 @@ export async function readTail<T>(file: string, limit: number): Promise<T[]> {
   }
 }
 
-export async function readAllArchive<T>(file: string, strict = false): Promise<T[]> {
+export async function readAllArchive<T>(file: string, strict = false, vault?: Vault): Promise<T[]> {
   const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return null;
@@ -143,8 +150,9 @@ export async function readAllArchive<T>(file: string, strict = false): Promise<T
     for await (const line of handle.readLines()) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      const decoded = vault ? vault.decode(rowLabel(file), trimmed) : trimmed;
       try {
-        rows.push(JSON.parse(trimmed) as T);
+        rows.push(JSON.parse(decoded) as T);
       } catch {
         const message = "Invalid JSON record in " + file;
         if (strict) throw new Error(message);

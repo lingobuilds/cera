@@ -5,11 +5,11 @@ import { fileURLToPath } from "node:url";
 
 const worker = fileURLToPath(new URL("../../scripts/embed.py", import.meta.url));
 
-export function similarities(home: string, query: string, texts: string[]): Promise<number[]> {
+export function similarities(home: string | null, query: string, texts: string[]): Promise<number[]> {
   const root = process.env.CERA_MODEL_DIR || path.join(homedir(), ".cache", "cera", "minilm");
   const python = path.join(root, "env", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   return new Promise((resolve, reject) => {
-    const proc = execFile(python, ["-I", "-X", "utf8", worker, root, path.join(home, "minilm-v1.sqlite")],
+    const proc = execFile(python, ["-I", "-X", "utf8", worker, root, home ? path.join(home, "minilm-v1.sqlite") : ":memory:"],
       { windowsHide: true, timeout: 45000, maxBuffer: 4096 * 1024 }, (error, stdout) => {
         if (error) return reject(error);
         try {

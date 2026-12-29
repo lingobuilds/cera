@@ -54,6 +54,7 @@ Commands:
   cera mcp [--lite] [--agent name]                  Start stdio MCP server, optionally with one initial tool
   cera init [--agents a,b | --all]   Link agents (default: detected only). Flags: --lite, --dry-run, --no-rules, --no-open
   cera unlink [--agents a,b]         Remove cera from selected agents (default: all linked)
+  cera encrypt <new-home> <new-key-file>  Copy memory to an encrypted home
   cera backup <new-directory>        Export tablets, tasks and archives
   cera restore <backup> <new-home>   Verify and restore into a fresh directory
   cera doctor                        Show detected/linked agents, console status and token stats
@@ -140,6 +141,13 @@ async function main(): Promise<void> {
 
   if (cmd === "help" || cmd === "-h" || cmd === "--help") {
     printHelp();
+    return;
+  }
+
+  if (cmd === "encrypt") {
+    if (pos.length !== 3 || !pos[1] || !pos[2]) throw new Error("Use cera encrypt <new-home> <new-key-file>");
+    const count = await store.backup(path.resolve(pos[1]), false, path.resolve(pos[2]));
+    console.log("Encrypted tablets: " + count + ". Keep the key safe. Set CERA_HOME and CERA_KEY_FILE together.");
     return;
   }
 

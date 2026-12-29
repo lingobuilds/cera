@@ -43,6 +43,12 @@ Run `npm run build` and then `node scripts/measure-memory.mjs` three times from 
 
 See [comparison and scale results](CERA-COMPARISON.md) (Turkish). Run `node scripts/scale-memory.mjs` after building for the seven-client check.
 
+## Optional encrypted storage (source build)
+
+Run `cera encrypt <new-home> <new-key-file>` from a plaintext home with other writers paused. Choose a new directory and a new file in an existing private directory outside both homes. This copies tablets, tasks and archives. The source, prior logs and backups remain untouched. The copy starts with fresh usage statistics and activity.
+
+Back up the key separately. Losing it makes the encrypted data inaccessible. Set `CERA_HOME` to the new directory and `CERA_KEY_FILE` to the absolute key file path in every client, then restart and verify the copy. Never share the key or put it in a project. Encrypted backups require the same key. See [storage limits](SECURITY.md).
+
 ## Storage and recovery
 
 - Use `cera backup <new-directory>` to export active tablets, tasks and archives. Each tablet is locked separately. Pause writers for a single point in time. Metrics, caches and agent settings are excluded.

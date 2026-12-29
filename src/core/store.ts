@@ -1,3 +1,4 @@
+import { Vault } from "./vault.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -84,7 +85,10 @@ export class CeraStore {
   readonly statsPath: string;
   readonly activityPath: string;
 
-  constructor(rootDir = getDefaultCeraHome()) {
+  private readonly vault: Vault;
+
+  constructor(rootDir = getDefaultCeraHome(), private readonly keyFile = process.env.CERA_KEY_FILE) {
+    this.vault = Vault.open(rootDir, keyFile);
     this.rootDir = rootDir;
     this.tabletsDir = path.join(rootDir, "tablets");
     this.archiveDir = path.join(rootDir, "archive");
@@ -123,11 +127,22 @@ export class CeraStore {
   }
 
   // Per-tablet snapshot. Publish the manifest last so partial backups cannot be restored.
-  async backup(directory: string, restore = false): Promise<number> {
+  async backup(directory: string, restore = false, newKey?: string): Promise<number> {
     const manifest = "cera-backup.json";
     const expected = restore ? JSON.parse(await fs.readFile(path.join(this.rootDir, manifest), "utf8")) : null;
     if (restore && (expected?.version !== 1 || !Array.isArray(expected.files))) throw new Error("Invalid backup");
-    const target = new CeraStore(directory);
+    if (newKey && (restore || this.vault.encrypted)) throw new Error("Encrypt a plaintext home only.");
+    if (newKey) {
+      const parent = await fs.realpath(path.dirname(path.resolve(newKey)));
+      await this.ensureDirs();
+      const destination = path.join(await fs.realpath(path.dirname(path.resolve(directory))), path.basename(path.resolve(directory)));
+      for (const home of [await fs.realpath(this.rootDir), destination]) {
+        const relative = path.relative(home, parent);
+        if (!relative.startsWith(".." + path.sep) && relative !== ".." && !path.isAbsolute(relative)) {
+          throw new Error("Keep the key outside the source and destination homes.");
+        }
+      }
+    }
     const files: { id: string; digest: string }[] = [];
     const ids = [];
     for await (const id of this.tabletIds()) ids.push(id);
@@ -136,31 +151,42 @@ export class CeraStore {
       throw new Error("Backup tablet list mismatch");
     }
     await fs.mkdir(directory, { mode: 0o700 });
+    if (newKey) await Vault.create(directory, newKey);
+    else await this.vault.mark(directory);
+    const target = new CeraStore(directory, newKey ?? this.keyFile);
     await target.ensureDirs();
     for (const id of ids) {
       await this.withTabletLock(id, async () => {
         const md = await fs.readFile(this.tabletPath(id), "utf8");
-        if (parseTabletMarkdown(md, id).id !== id) throw new Error("Unexpected tablet ID");
+        if (parseTabletMarkdown(this.vault.decode(id + ".md", md), id).id !== id) throw new Error("Unexpected tablet ID");
         const file = this.archivePath(id);
-        await readAllArchive(file, true);
+        await readAllArchive(file, true, this.vault);
         const log = await fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return "";
           throw error;
         });
         const digest = contentDigest(JSON.stringify([md, log]));
         if (restore && expected.files[files.length].digest !== digest) throw new Error("Backup mismatch for " + id);
-        await writeFileAtomic(target.tabletPath(id), md);
-        if (log) await writeFileAtomic(target.archivePath(id), log);
+        if (newKey) {
+          await target.vault.write(target.tabletPath(id), md);
+          const rows = log.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line));
+          await appendRows(target.archivePath(id), rows, undefined, 1, target.vault);
+          const copied = await target.getTabletWithArchive(id, Infinity);
+          if (!copied || copied.archive.length !== rows.length) throw new Error("Incomplete encrypted copy.");
+        } else {
+          await writeFileAtomic(target.tabletPath(id), md);
+          if (log) await writeFileAtomic(target.archivePath(id), log);
+        }
         files.push({ id, digest });
       });
     }
-    if (!restore) await writeFileAtomic(path.join(directory, manifest), JSON.stringify({ version: 1, files }));
+    if (!restore && !newKey) await writeFileAtomic(path.join(directory, manifest), JSON.stringify({ version: 1, files }));
     return files.length;
   }
 
   async readArchive(id: string, limit = 20): Promise<TabletEntry[]> {
     const slug = slugify(id);
-    return this.withTabletLock(slug, () => readTail<TabletEntry>(this.archivePath(slug), limit));
+    return this.withTabletLock(slug, () => readTail<TabletEntry>(this.archivePath(slug), limit, this.vault));
   }
 
   private async toView(tablet: Tablet): Promise<TabletView> {
@@ -181,7 +207,7 @@ export class CeraStore {
 
   private async readTablet(id: string, listing = false): Promise<Tablet | null> {
     try {
-      const raw = await fs.readFile(this.tabletPath(id), "utf8");
+      const raw = await this.vault.read(this.tabletPath(id));
       if (!/^\uFEFF?---/.test(raw)) {
         if (listing) return null;
         throw new Error(`Missing tablet metadata in ${id}. File left unchanged.`);
@@ -227,7 +253,7 @@ export class CeraStore {
       this.archiveCache.set(id, previous);
       return previous.rows;
     }
-    const rows = await readAllArchive<TabletEntry>(file);
+    const rows = await readAllArchive<TabletEntry>(file, false, this.vault);
     const bytes = Number(stat.size);
     const budget = 16 * 1024 * 1024;
     if (bytes <= budget && rows.length) {
@@ -248,8 +274,8 @@ export class CeraStore {
       const tablet = await this.readTablet(id, listing);
       if (!tablet) return null;
       const archive = limit === Infinity
-        ? reuse ? await this.cachedArchive(id) : await readAllArchive<TabletEntry>(this.archivePath(id))
-        : await readTail<TabletEntry>(this.archivePath(id), limit);
+        ? reuse ? await this.cachedArchive(id) : await readAllArchive<TabletEntry>(this.archivePath(id), false, this.vault)
+        : await readTail<TabletEntry>(this.archivePath(id), limit, this.vault);
       return { tablet: await this.toView(tablet), archive };
     });
   }
@@ -282,9 +308,9 @@ export class CeraStore {
     tablet: Tablet, requested?: number | null | "auto", overflow: TabletEntry[] = [], revisions = 1
   ): Promise<void> {
     const persist = async () => {
-      const commit = () => writeFileAtomic(this.tabletPath(tablet.id), serializeTabletMarkdown(tablet));
+      const commit = () => this.vault.write(this.tabletPath(tablet.id), serializeTabletMarkdown(tablet));
       if (!overflow.length) return commit();
-      await persistOverflow(this.archivePath(tablet.id), overflow, tablet.rev, commit, revisions);
+      await persistOverflow(this.archivePath(tablet.id), overflow, tablet.rev, commit, revisions, this.vault);
     };
     if (requested === undefined || requested === null || tablet.sealed) {
       if (requested === null || tablet.sealed) tablet.slot = null;
@@ -458,7 +484,7 @@ export class CeraStore {
     let warning = "";
     if (rank && hits.length) {
       try {
-        const scores = await similarities(this.rootDir, rawQuery, hits.map(h => h.text));
+        const scores = await similarities(this.vault.encrypted ? null : this.rootDir, rawQuery, hits.map(h => h.text));
         hits = hits.filter((hit, i) => {
           if (hit.score < 8 && scores[i] < 0.35) return false;
           hit.score = Math.min(1, hit.score / 16) + scores[i] * 2 + (hit.kind === "decision" ? 0.05 : 0);
@@ -627,8 +653,8 @@ export class CeraStore {
         // Explicit open re-warms a sealed tablet automatically.
         tablet.sealed = false;
       }
-      await writeFileAtomic(this.tabletPath(slug), serializeTabletMarkdown(tablet));
-      const archiveTail = opts.includeArchive ? await readTail<TabletEntry>(this.archivePath(slug), 15) : undefined;
+      await this.vault.write(this.tabletPath(slug), serializeTabletMarkdown(tablet));
+      const archiveTail = opts.includeArchive ? await readTail<TabletEntry>(this.archivePath(slug), 15, this.vault) : undefined;
       return { view: await this.toView(tablet), archiveTail };
     });
 
@@ -845,7 +871,7 @@ export class CeraStore {
       tablet.updatedAt = now;
       tablet.lastTouchedAt = now;
       tablet.touchCount += 1;
-      await writeFileAtomic(this.tabletPath(slug), serializeTabletMarkdown(tablet));
+      await this.vault.write(this.tabletPath(slug), serializeTabletMarkdown(tablet));
       return { tablet: await this.toView(tablet), handoff };
     });
 
@@ -923,7 +949,7 @@ export class CeraStore {
       tablet.rev += 1;
       tablet.updatedAt = now;
       tablet.lastTouchedAt = now;
-      await writeFileAtomic(this.tabletPath(slug), serializeTabletMarkdown(tablet));
+      await this.vault.write(this.tabletPath(slug), serializeTabletMarkdown(tablet));
       return { tablet: await this.toView(tablet), changed: true };
     });
 
@@ -1030,7 +1056,7 @@ export class CeraStore {
   async getStats(): Promise<CeraStats> {
     await this.ensureDirs();
     try {
-      const raw = await fs.readFile(this.statsPath, "utf8");
+      const raw = await this.vault.read(this.statsPath);
       const stats = JSON.parse(raw.replace(/^\uFEFF/, "")) as CeraStats;
       const valid = (n: number) => Number.isFinite(n) && n >= 0;
       if (!stats || (stats.mcp !== undefined && (!stats.mcp ||
@@ -1066,13 +1092,13 @@ export class CeraStore {
     if (size >= 4 * 1024 * 1024) {
       await fs.rename(this.activityPath, this.activityPath + ".previous");
     }
-    await appendRows(this.activityPath, [event]);
+    await appendRows(this.activityPath, [event], undefined, 1, this.vault);
   }
 
   async getActivity(limit = 30): Promise<ActivityEvent[]> {
-    const recent = (await readTail<ActivityEvent>(this.activityPath, limit)).reverse();
+    const recent = (await readTail<ActivityEvent>(this.activityPath, limit, this.vault)).reverse();
     if (recent.length < limit) {
-      const older = await readTail<ActivityEvent>(this.activityPath + ".previous", limit - recent.length);
+      const older = await readTail<ActivityEvent>(this.activityPath + ".previous", limit - recent.length, this.vault);
       return recent.concat(older.reverse());
     }
     return recent;
@@ -1091,7 +1117,7 @@ export class CeraStore {
       totals.arguments += input;
       totals.replies += output;
       stats.updatedAt = new Date().toISOString();
-      await writeFileAtomic(this.statsPath, JSON.stringify(stats, null, 2));
+      await this.vault.write(this.statsPath, JSON.stringify(stats, null, 2));
     });
   }
 
@@ -1137,7 +1163,7 @@ export class CeraStore {
       ag.lastSeen = now;
       stats.byAgent = { ...stats.byAgent, [key]: ag };
 
-      await writeFileAtomic(this.statsPath, JSON.stringify(stats, null, 2));
+      await this.vault.write(this.statsPath, JSON.stringify(stats, null, 2));
       await this.appendActivity(fullEvt);
     }).catch((error: NodeJS.ErrnoException) => {
       // A caller retrying an already committed save would duplicate the entry.

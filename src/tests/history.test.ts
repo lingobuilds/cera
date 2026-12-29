@@ -259,3 +259,45 @@ test("activity rotation retains recent history and caps new agent buckets", asyn
   assert.deepEqual((await store.getActivity(2)).map(e => e.agent), ["new", "old"]);
   assert.equal((await store.getStats()).byAgent["(other)"].writes, 1);
 });
+
+test("encrypted homes protect live records and preserve ciphertext through backup and restore", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-vault-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const key = path.join(dir, "private.key");
+  const source = new CeraStore(path.join(dir, "source"));
+  const dest = path.join(dir, "vault");
+  const tablet = "project";
+  const first = await source.saveEntry({ tablet, text: "confidential archive" });
+  await source.saveEntry({ tablet, text: "confidential note", resolveIds: [first.entry.id] });
+  await source.addHandoff({ tablet, from: "demo", to: "other", task: "confidential task" });
+  await assert.rejects(source.backup(dest, false, path.join(source.rootDir, "key")), /outside/);
+  assert.equal(await source.backup(dest, false, key), 1);
+  assert.throws(() => new CeraStore(dest, ""), /CERA_KEY_FILE/);
+  const wrong = path.join(dir, "wrong.key");
+  await fs.writeFile(wrong, Buffer.alloc(32));
+  assert.throws(() => new CeraStore(dest, wrong), /authentication/);
+  const vault = new CeraStore(dest, key);
+  assert.equal((await vault.readArchive(tablet))[0].text, first.entry.text);
+  const latest = await vault.saveEntry({ tablet, agent: "confidential", text: "confidential update" });
+  await vault.saveEntry({ tablet, text: "confidential final", resolveIds: [latest.entry.id] });
+  assert.ok((await vault.searchMemory("confidential")).hits.some(h => h.source === "archive"));
+  assert.equal((await vault.getStats()).byAgent.confidential.writes, 1);
+  assert.ok((await vault.getActivity()).some(e => e.agent === "confidential"));
+  const copy = path.join(dir, "backup");
+  await vault.backup(copy);
+  const restored = path.join(dir, "restored");
+  await new CeraStore(copy, key).backup(restored, true);
+  const data = await new CeraStore(restored, key).getTabletWithArchive(tablet, Infinity);
+  assert.equal(data?.tablet.handoffs[0].task, "confidential task");
+  assert.equal(data?.archive.length, 2);
+  for (const root of [dest, copy, restored]) {
+    for (const file of await fs.readdir(root, { recursive: true })) {
+      const name = path.join(root, file);
+      if ((await fs.stat(name)).isFile()) assert.ok(!(await fs.readFile(name, "utf8")).includes("confidential"));
+    }
+  }
+  assert.equal((await source.getTablet(tablet))?.entries.length, 1);
+  const file = path.join(dest, "archive", "project.jsonl");
+  await fs.appendFile(file, '{"text":"unexpected plaintext"}\n');
+  await assert.rejects(vault.readArchive(tablet), /authentication/);
+});
