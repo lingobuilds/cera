@@ -1,6 +1,6 @@
 # Cera ikinci beyin ve yedi ajan denetimi
 
-## Güncel ölçüm · 7859e0a
+## Güncel ölçüm · v0.1.1
 
 Windows ve Node 24.16.0 üzerinde aynı derlemeyle üç kez `node scripts/measure-memory.mjs` çalıştırıldı. Her hücrede sırasıyla ilk kontrol, on kontrol ve on kontrol artı bir kayıt için toplam MCP tokenı yer alıyor.
 
