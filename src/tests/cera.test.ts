@@ -157,6 +157,14 @@ test("agent integrator links & unlinks JSON and Codex TOML cleanly without touch
     assert.match(tomlAfter, /\[mcp_servers\.other\]/);
     assert.match(tomlAfter, /\[mcp_servers\.cera\]/);
 
+    const inserted = "# cera:start\n" + tomlAfter +
+      "[mcp_servers.cera.env]\nMODE = 'demo'\n[mcp_servers.extra]\ncommand = 'other'\n# cera:end\n";
+    await fs.writeFile(codexToml, inserted);
+    await linkAgent(codex, DIST_CLI, { lite: true });
+    const relinked = await fs.readFile(codexToml, "utf8");
+    assert.match(relinked, /MODE = 'demo'/);
+    assert.match(relinked, /--lite/);
+    assert.equal(await fs.readFile(codexToml + ".cera.latest.bak", "utf8"), inserted);
     const jsonAfter = JSON.parse(await fs.readFile(cursorJson, "utf8")) as {
       mcpServers: Record<string, unknown>;
     };
@@ -170,6 +178,8 @@ test("agent integrator links & unlinks JSON and Codex TOML cleanly without touch
     await unlinkAgent(cursor);
 
     const tomlClean = await fs.readFile(codexToml, "utf8");
+    assert.match(tomlClean, /command = 'other'/);
+    assert.doesNotMatch(tomlClean, /cera\.env/);
     assert.match(tomlClean, /\[mcp_servers\.other\]/);
     assert.doesNotMatch(tomlClean, /\[mcp_servers\.cera\]/);
 

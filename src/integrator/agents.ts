@@ -1,3 +1,4 @@
+import { parseTOML, getStaticTOMLValue, type AST } from "toml-eslint-parser";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
@@ -168,7 +169,7 @@ async function isConfigLinked(target: AgentTarget): Promise<boolean> {
   try {
     const raw = await fs.readFile(target.configPath, "utf8");
     if (target.configKind === "toml-codex") {
-      return /^\[mcp_servers\.cera\]/m.test(raw);
+      return ceraTables(raw).some(t => t.resolvedKey.length === 2);
     }
     const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
     return Boolean(parsed.mcpServers && parsed.mcpServers.cera);
@@ -207,36 +208,44 @@ export async function inspectAgents(
   return statuses;
 }
 
-function escapeTomlString(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+function ceraTables(raw: string) {
+  return parseTOML(raw).body[0].body.filter((item): item is AST.TOMLTable =>
+    item.type === "TOMLTable" && item.resolvedKey[0] === "mcp_servers" && item.resolvedKey[1] === "cera");
 }
 
-const TOML_BLOCK_RE = /\r?\n?# cera:start[\s\S]*?# cera:end\r?\n?/g;
-
-function upsertTomlMcp(raw: string, cmd: { command: string; args: string[] }): string {
-  const cleaned = raw.replace(TOML_BLOCK_RE, "\n").trimEnd();
-  // Also strip any manual [mcp_servers.cera] block if present without markers.
-  const withoutManual = cleaned.replace(
-    /\r?\n?\[mcp_servers\.cera\][\s\S]*?(?=\r?\n\[|$)/,
-    ""
-  ).trimEnd();
-  const argsList = cmd.args.map((a) => `"${escapeTomlString(a)}"`).join(", ");
-  const block = [
-    "# cera:start",
-    "[mcp_servers.cera]",
-    `command = "${escapeTomlString(cmd.command)}"`,
-    `args = [${argsList}]`,
-    "# cera:end",
-    "",
-  ].join("\n");
-  return withoutManual ? `${withoutManual}\n\n${block}` : block;
-}
-
-function removeTomlMcp(raw: string): string {
-  return raw
-    .replace(TOML_BLOCK_RE, "\n")
-    .replace(/\r?\n?\[mcp_servers\.cera\][\s\S]*?(?=\r?\n\[|$)/, "")
-    .trimEnd() + "\n";
+function editToml(raw: string, cmd?: { command: string; args: string[] }): string {
+  const tables = ceraTables(raw);
+  const root = tables.find(t => t.resolvedKey.length === 2);
+  const newline = raw.includes("\r\n") ? "\r\n" : "\n";
+  const edits: { range: [number, number]; text: string }[] = [];
+  if (!cmd) {
+    for (const table of tables) edits.push({ range: table.range, text: "" });
+    for (const comment of parseTOML(raw).comments) {
+      if (/^# cera:(start|end)$/.test(raw.slice(...comment.range)) &&
+          !tables.some(t => t.range[0] <= comment.range[0] && t.range[1] >= comment.range[1])) {
+        edits.push({ range: comment.range, text: "" });
+      }
+    }
+  } else {
+    const missing: string[] = [];
+    for (const [key, value] of Object.entries(cmd)) {
+      const field = root?.body.find(k => k.key.keys.length === 1 && getStaticTOMLValue(k.key)[0] === key);
+      if (field) edits.push({ range: field.value.range, text: JSON.stringify(value) });
+      else missing.push(key + " = " + JSON.stringify(value));
+    }
+    if (!root) {
+      raw += (raw ? newline + newline : "") + ["[mcp_servers.cera]", ...missing, ""].join(newline);
+    } else if (missing.length) {
+      const end = raw.indexOf("\n", root.range[1]);
+      const pos = end < 0 ? raw.length : end + 1;
+      edits.push({ range: [pos, pos], text: (end < 0 ? newline : "") + missing.join(newline) + newline });
+    }
+  }
+  for (const { range: [a, b], text } of edits.sort((a, b) => b.range[0] - a.range[0])) {
+    raw = raw.slice(0, a) + text + raw.slice(b);
+  }
+  parseTOML(raw);
+  return raw;
 }
 
 function upsertMarkdownRule(raw: string): string {
@@ -287,7 +296,7 @@ export async function linkAgent(
   const raw = await readOptional(target.configPath);
   let config: string;
   if (target.configKind === "toml-codex") {
-    config = upsertTomlMcp(raw ?? "", cmd);
+    config = editToml(raw ?? "", cmd);
   } else {
     let obj: unknown;
     try {
@@ -305,6 +314,9 @@ export async function linkAgent(
   const rulePath = opts.skipRules ? undefined : target.rulePath;
   const rule = rulePath ? await readOptional(rulePath) : undefined;
   await backupOnce(target.configPath);
+  if (target.configKind === "toml-codex" && raw !== undefined && raw !== config) {
+    await writeFileAtomic(target.configPath + ".cera.latest.bak", raw);
+  }
   if (rulePath) await backupOnce(rulePath);
   await writeFileAtomic(target.configPath, config);
   if (rulePath) {
@@ -327,8 +339,10 @@ export async function unlinkAgent(
     try {
       const raw = await fs.readFile(cfgPath, "utf8");
       if (target.configKind === "toml-codex") {
-        if (/\[mcp_servers\.cera\]/.test(raw)) {
-          await writeFileAtomic(cfgPath, removeTomlMcp(raw));
+        if (ceraTables(raw).length) {
+          const next = editToml(raw);
+          await writeFileAtomic(cfgPath + ".cera.latest.bak", raw);
+          await writeFileAtomic(cfgPath, next);
           removed = true;
         }
       } else if (raw.trim() !== "") {
@@ -368,40 +382,18 @@ export async function unlinkAgent(
   return { removed, configPath: target.configPath };
 }
 
-function unescapeTomlString(s: string): string {
-  return s.replace(/\\(["\\])/g, "$1");
-}
-
 async function extractConfiguredMcpCommand(
   target: AgentTarget
 ): Promise<{ command: string; args: string[] } | null> {
   if (!(await exists(target.configPath))) return null;
   try {
     const raw = await fs.readFile(target.configPath, "utf8");
-    if (target.configKind === "toml-codex") {
-      const sectionMatch = raw.match(
-        /(?:^|\r?\n)\[mcp_servers\.cera\][ \t]*(?:\r?\n|$)([\s\S]*?)(?=\r?\n\[|$)/
-      );
-      if (!sectionMatch) return null;
-      const body = sectionMatch[1];
-      const cmdMatch = body.match(/^\s*command\s*=\s*"((?:\\.|[^"\\])*)"/m);
-      if (!cmdMatch) return null;
-      const argsMatch = body.match(/^\s*args\s*=\s*\[([\s\S]*?)\]/m);
-      const args: string[] = [];
-      if (argsMatch) {
-        const strRe = /"((?:\\.|[^"\\])*)"/g;
-        let m: RegExpExecArray | null;
-        while ((m = strRe.exec(argsMatch[1])) !== null) {
-          args.push(unescapeTomlString(m[1]));
-        }
-      }
-      return { command: unescapeTomlString(cmdMatch[1]), args };
-    }
-
-    const parsed = JSON.parse(raw) as {
+    const parsed = (target.configKind === "toml-codex"
+      ? getStaticTOMLValue(parseTOML(raw)) : JSON.parse(raw)) as {
+      mcp_servers?: Record<string, { command?: unknown; args?: unknown }>;
       mcpServers?: Record<string, { command?: unknown; args?: unknown }>;
     };
-    const entry = parsed?.mcpServers?.cera;
+    const entry = target.configKind === "toml-codex" ? parsed?.mcp_servers?.cera : parsed?.mcpServers?.cera;
     if (!entry || typeof entry.command !== "string" || !entry.command.trim()) return null;
     const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
     return { command: entry.command, args };
