@@ -58,8 +58,11 @@ export function relatedTerms(terms: string[], focused: boolean) {
   const alternatives = synonyms.filter(group => group.some(word => terms.includes(word)))
     .map(group => group.filter(word => !terms.includes(word)));
   if (!related.length && !alternatives.length) return undefined;
-  return (words: string[]) => Math.max(
-    related.filter(group => matches(words, group)).length,
-    alternatives.filter(group => group.some(word => words.includes(word))).length
-  );
+  return {
+    roots: [...related.flat(), ...alternatives.flat()],
+    score: (words: string[]) => Math.max(
+      related.filter(group => matches(words, group)).length,
+      alternatives.filter(group => group.some(word => words.includes(word))).length
+    ),
+  };
 }

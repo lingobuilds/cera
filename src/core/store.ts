@@ -1,3 +1,4 @@
+import { indexedSearch } from "./search-index.js";
 import { Vault } from "./vault.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -113,6 +114,10 @@ export class CeraStore {
     return path.join(this.archiveDir, `${slugify(id)}.jsonl`);
   }
 
+  private indexPath(id: string) {
+    return path.join(this.rootDir, ".search", id + ".v1.idx");
+  }
+
   private lockPath(name: string): string {
     return path.join(this.locksDir, `${name}.lock`);
   }
@@ -189,10 +194,10 @@ export class CeraStore {
     return this.withTabletLock(slug, () => readTail<TabletEntry>(this.archivePath(slug), limit, this.vault));
   }
 
-  private async toView(tablet: Tablet): Promise<TabletView> {
+  private async toView(tablet: Tablet, knownCount?: number): Promise<TabletView> {
     const { heat, band } = computeHeat(tablet);
     const activeChars = measureEntriesChars(tablet.entries) + tablet.summary.length;
-    const archivedCount = await this.archiveCounts.get(this.archivePath(tablet.id));
+    const archivedCount = knownCount ?? await this.archiveCounts.get(this.archivePath(tablet.id));
     return {
       ...tablet,
       heat,
@@ -339,7 +344,7 @@ export class CeraStore {
   /**
    * Computes honest baseline token estimate for all stored knowledge if loaded the traditional way.
    */
-  private async estimateTotalCorpusTokens(tablets: TabletView[]): Promise<number> {
+  private async estimateTotalCorpusTokens(tablets: Pick<TabletView, "activeTokens" | "archivedCount">[]): Promise<number> {
     let total = 0;
     for (const t of tablets) {
       // Traditional Markdown notes are typically ~4x verbose + include full archive history.
@@ -365,7 +370,7 @@ export class CeraStore {
     const terms = Array.from(
       new Set(normQuery.split(/[^a-z0-9_#-]+/).filter((t) => t.length >= 2 || /^\d$/.test(t)))
     );
-    const tablets: TabletView[] = [];
+    const tablets: Pick<TabletView, "activeTokens" | "archivedCount">[] = [];
     const related = relatedTerms(terms, !!scope);
     const rank = semantic && !reference && !backlink;
     const limit = Math.max(1, Math.min(20, opts.limit ?? (scope || rank ? 2 : 8)));
@@ -393,20 +398,30 @@ export class CeraStore {
           matched += 1;
         }
       }
-      const concepts = related?.(words) ?? 0;
+      const concepts = related?.score(words) ?? 0;
       if (matched === 0 && !concepts) return 0;
       score += concepts * 1.4;
       if (terms.length > 1 && matched === terms.length) score += 4;
       return score;
     };
 
+    const lookup = reference ? ["!" + reference[2]] : backlink ? [normQuery] : [...terms, ...(related?.roots ?? [])];
     let hits: SearchHit[] = [];
     for await (const id of scope ? [scope] : this.tabletIds()) {
       if (reference && reference[1] !== id) continue;
-      const item = await this.snapshot(id, Infinity, true, true);
+      const item = rank
+        ? await this.snapshot(id, Infinity, true, true)
+        : await this.withTabletLock(id, () => indexedSearch(
+          id, this.tabletPath(id), this.archivePath(id), this.indexPath(id), this.vault, lookup,
+          async count => {
+            const tablet = await this.readTablet(id, true);
+            return tablet ? this.toView(tablet, count) : null;
+          }
+        ));
       if (!item) continue;
+      tablets.push("stats" in item ? item.stats : item.tablet);
       const { tablet: t, archive: archived } = item;
-      tablets.push(t);
+      if (!t) continue;
       const metaText = scope ? t.summary : `${t.id} ${t.title} ${t.summary} ${t.tags.join(" ")}`;
       const prefix = scope ? "" : t.id + " ";
       const metaScore = scoreText(metaText);
@@ -1046,6 +1061,7 @@ export class CeraStore {
       try {
         await fs.unlink(this.tabletPath(slug));
         await fs.unlink(this.archivePath(slug)).catch(() => {});
+        await fs.unlink(this.indexPath(slug)).catch(() => {});
         return true;
       } catch {
         return false;

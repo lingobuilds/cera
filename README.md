@@ -54,7 +54,7 @@ Back up the key separately. Losing it makes the encrypted data inaccessible. Set
 - Use `cera backup <new-directory>` to export active tablets, tasks and archives. Each tablet is locked separately. Pause writers for a single point in time. Metrics, caches and agent settings are excluded.
 - Use `cera restore <backup> <new-home>` with a trusted backup. Restore checks the manifest and refuses existing destinations. Only use the new directory as `CERA_HOME` after the command succeeds. A failed operation may leave an incomplete directory. Keep the original files.
 - Non-ASCII names get a readable prefix and stable suffix. Use the returned ID for links. Older IDs remain accessible by their exact stored name. Review earlier collisions manually before separating mixed notes.
-- Activity rotates at 4 MiB with one previous file. Lifetime metrics keep existing agents and group additional names after 256 under `(other)`. Repeated searches reuse unchanged archives up to 16 MiB of source data per process. A global search still scans the text.
+- Activity rotates at 4 MiB with one previous file. Lifetime metrics keep existing agents and group additional names after 256 under `(other)`. The source build indexes keywords, links and note references in \`.search\`. The first search reads the archive. Later searches check file metadata and inspect matching blocks of up to 32 notes. An archive change rebuilds its index. Common terms may match every block. Semantic ranking still examines all candidate notes. Encrypted homes also encrypt their indexes.
 
 ## Quick Start (1-time setup)
 

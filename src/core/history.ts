@@ -139,6 +139,21 @@ export async function readTail<T>(file: string, limit: number, vault?: Vault): P
   }
 }
 
+export function decodeArchiveRow<T>(file: string, line: string, strict = false, vault?: Vault): T | undefined {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const decoded = vault ? vault.decode(rowLabel(file), trimmed) : trimmed;
+  let row: T;
+  try { row = JSON.parse(decoded); }
+  catch {
+    const message = "Invalid JSON record in " + file;
+    if (strict) throw new Error(message);
+    console.warn(message);
+    return;
+  }
+  return verifyRow(row);
+}
+
 export async function readAllArchive<T>(file: string, strict = false, vault?: Vault): Promise<T[]> {
   const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -148,21 +163,13 @@ export async function readAllArchive<T>(file: string, strict = false, vault?: Va
   const rows: T[] = [];
   try {
     for await (const line of handle.readLines()) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const decoded = vault ? vault.decode(rowLabel(file), trimmed) : trimmed;
-      try {
-        rows.push(JSON.parse(decoded) as T);
-      } catch {
-        const message = "Invalid JSON record in " + file;
-        if (strict) throw new Error(message);
-        console.warn(message);
-      }
+      const row = decodeArchiveRow<T>(file, line, strict, vault);
+      if (row !== undefined) rows.push(row);
     }
   } finally {
     await handle.close();
   }
-  return rows.map(verifyRow);
+  return rows;
 }
 
 export class ArchiveCounts {

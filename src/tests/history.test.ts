@@ -301,3 +301,46 @@ test("encrypted homes protect live records and preserve ciphertext through backu
   await fs.appendFile(file, '{"text":"unexpected plaintext"}\n');
   await assert.rejects(vault.readArchive(tablet), /authentication/);
 });
+
+test("a restarted keyword search reads only candidate blocks and rebuilds a broken index", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-index-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const writer = new CeraStore(dir);
+  const text = Array.from({ length: 120 }, (_, i) =>
+    (i === 44 ? "Ödeme [[x]] zqxneedle " : "sıradan ") + i + " 🧭".repeat(60));
+  const saved = await writer.saveEntry({ tablet: "demo", text });
+  await writer.saveEntry({ tablet: "unrelated", text: "another project" });
+  const archive = path.join(writer.archiveDir, "demo.jsonl");
+  const size = (await fs.stat(archive)).size;
+  await writer.searchMemory("sıradan");
+  const index = path.join(dir, ".search", "demo.v1.idx");
+  await fs.access(index);
+  const open = fs.open;
+  let bytes = 0;
+  const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (args[0] === archive) {
+      const read = handle.read.bind(handle);
+      t.mock.method(handle, "read", async (buffer: Buffer, offset: number, length: number, pos: number) => {
+        const result = await read(buffer, offset, length, pos);
+        bytes += result.bytesRead;
+        return result;
+      });
+    }
+    return handle;
+  });
+  const reader = new CeraStore(dir);
+  assert.equal((await reader.searchMemory("missingtext")).hits.length, 0);
+  assert.equal(bytes, 0);
+  assert.equal((await reader.searchMemory("zqxneedle")).hits[0].text, text[44]);
+  assert.ok(bytes > 0 && bytes < size / 2);
+  t.diagnostic("archive bytes read " + bytes + " of " + size);
+  spy.mock.restore();
+  for (const q of ["payment", "[[x]]", "demo#" + saved.batch![44].id, "deme"]) {
+    assert.ok((await reader.searchMemory(q)).hits.some(h => h.text === text[44]), q);
+  }
+  await fs.writeFile(index, "damaged");
+  assert.equal((await reader.searchMemory("zqxneedle")).hits[0].text, text[44]);
+  await writer.deleteTablet("demo");
+  await assert.rejects(fs.access(index), /ENOENT/);
+});
