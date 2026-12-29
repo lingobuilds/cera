@@ -20,18 +20,6 @@ const appState = {
   openDroplet: null,
 };
 
-function slugify(s) {
-  return (
-    String(s || "")
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+/, "")
-      .slice(0, 48)
-      .replace(/-+$/, "") || "untitled"
-  );
-}
-
 function spawnRipple(target) {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const r = target?.getBoundingClientRect?.();
@@ -965,17 +953,16 @@ function bindEvents() {
     const title = $("newTitle").value.trim();
     const text = $("newText").value.trim();
     if (!title || !text) return;
-    const tablet = slugify(title);
-    await api("/api/save", {
+    const saved = await api("/api/save", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tablet, title, text, createOnly: true, kind: "fact", agent: "console" }),
+      body: JSON.stringify({ tablet: title, title, text, createOnly: true, kind: "fact", agent: "console" }),
     });
     closeModals();
     setView("desk");
     toast(`Created "${title}"`);
     await refresh({ forceAll: true });
-    await openTablet(tablet);
+    await openTablet(saved.tablet.id);
   });
 
   onAction($("assignForm"), "submit", async () => {

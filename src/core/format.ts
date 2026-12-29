@@ -20,13 +20,18 @@ export function estimateTokens(text: string): number {
 }
 
 export function slugify(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .trim()
+  const name = raw.trim().normalize("NFC").toLowerCase();
+  // Keep existing ASCII IDs addressable. A suffix distinguishes lossy transliterations.
+  const unicode = /[^\x00-\x7f]/.test(name) && /[\p{L}\p{N}]/u.test(name);
+  const cleaned = name.normalize("NFKD").replace(/\p{M}/gu, "").replace(/ı/g, "i")
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+/, "")
     .slice(0, 48)
     .replace(/-+$/, "");
+  if (unicode) {
+    const suffix = createHash("sha256").update(name).digest("hex").slice(0, 12);
+    return (cleaned.slice(0, 35).replace(/-+$/, "") || "tablet") + "-" + suffix;
+  }
   if (!cleaned) throw new Error("A tablet ID must include a letter (a-z), number or underscore.");
   return cleaned;
 }

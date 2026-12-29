@@ -200,3 +200,16 @@ test("damaged counters stay intact and a failed activity log cannot turn a commi
   assert.equal((await store.saveEntry({ tablet: "demo", text: "once" })).tablet.rev, 3);
   assert.equal((await store.getTablet("demo"))?.entries.length, 3);
 });
+
+test("Unicode names preserve distinct tablets and canonical spelling", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-names-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new CeraStore(dir);
+  for (const name of ["Çağrı", "Ağrı", "Ödeme", "odeme", "東京", "a-r"]) {
+    const { tablet } = await store.saveEntry({ tablet: name, text: name });
+    assert.equal(tablet.rev, 1);
+    assert.equal((await store.getTablet(name.normalize("NFD")))?.id, tablet.id);
+    assert.equal((await store.getTablet(tablet.id))?.entries[0].text, name);
+  }
+  assert.equal((await store.listTablets()).length, 6);
+});
