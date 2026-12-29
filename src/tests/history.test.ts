@@ -245,3 +245,17 @@ test("cached searches detect same-size edits and other writers", async t => {
   await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("summer", "spring"));
   await assert.rejects(store.searchMemory("spring"), /integrity/);
 });
+
+test("activity rotation retains recent history and caps new agent buckets", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-log-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new CeraStore(dir);
+  await store.saveEntry({ tablet: "one", text: "start", agent: "first" });
+  const stats = await store.getStats();
+  for (let i = 1; i < 256; i++) stats.byAgent["demo" + i] = stats.byAgent.first;
+  await fs.writeFile(store.statsPath, JSON.stringify(stats));
+  await fs.appendFile(store.activityPath, "\n".repeat(4 * 1024 * 1024) + '{"agent":"old"}\n');
+  await store.saveEntry({ tablet: "one", text: "next", agent: "new" });
+  assert.deepEqual((await store.getActivity(2)).map(e => e.agent), ["new", "old"]);
+  assert.equal((await store.getStats()).byAgent["(other)"].writes, 1);
+});

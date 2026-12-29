@@ -1058,8 +1058,24 @@ export class CeraStore {
     }
   }
 
+  private async appendActivity(event: ActivityEvent) {
+    const size = await fs.stat(this.activityPath).then(s => s.size).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return 0;
+    });
+    if (size >= 4 * 1024 * 1024) {
+      await fs.rename(this.activityPath, this.activityPath + ".previous");
+    }
+    await appendRows(this.activityPath, [event]);
+  }
+
   async getActivity(limit = 30): Promise<ActivityEvent[]> {
-    return (await readTail<ActivityEvent>(this.activityPath, limit)).reverse();
+    const recent = (await readTail<ActivityEvent>(this.activityPath, limit)).reverse();
+    if (recent.length < limit) {
+      const older = await readTail<ActivityEvent>(this.activityPath + ".previous", limit - recent.length);
+      return recent.concat(older.reverse());
+    }
+    return recent;
   }
 
   // Separate from modeled savings and legacy operation counts. Never persist argument text here.
@@ -1088,7 +1104,7 @@ export class CeraStore {
       const stats = await this.getStats();
       if (stats.warning) {
         console.warn(stats.warning);
-        await appendRows(this.activityPath, [fullEvt]);
+        await this.appendActivity(fullEvt);
         return;
       }
       stats.totalCalls += 1;
@@ -1103,7 +1119,9 @@ export class CeraStore {
           : 0;
       stats.updatedAt = now;
 
-      const ag = Object.hasOwn(stats.byAgent, evt.agent) ? stats.byAgent[evt.agent] : {
+      const key = !Object.hasOwn(stats.byAgent, evt.agent) && Object.keys(stats.byAgent).length >= 256
+        ? "(other)" : evt.agent;
+      const ag = Object.hasOwn(stats.byAgent, key) ? stats.byAgent[key] : {
         reads: 0,
         writes: 0,
         handoffs: 0,
@@ -1117,10 +1135,10 @@ export class CeraStore {
       ag.tokensSent += sent;
       ag.tokensSaved += saved;
       ag.lastSeen = now;
-      stats.byAgent = { ...stats.byAgent, [evt.agent]: ag };
+      stats.byAgent = { ...stats.byAgent, [key]: ag };
 
       await writeFileAtomic(this.statsPath, JSON.stringify(stats, null, 2));
-      await appendRows(this.activityPath, [fullEvt]);
+      await this.appendActivity(fullEvt);
     }).catch((error: NodeJS.ErrnoException) => {
       // A caller retrying an already committed save would duplicate the entry.
       console.warn(`Could not record Cera usage (${error.code || "metrics error"}).`);
