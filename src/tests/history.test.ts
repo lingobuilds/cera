@@ -214,3 +214,20 @@ test("Unicode names preserve distinct tablets and canonical spelling", async t =
   }
   assert.equal((await store.listTablets()).length, 6);
 });
+
+test("backup and restore preserve archives, reject overwrites and report damage", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-backup-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const source = new CeraStore(path.join(dir, "home"));
+  const copy = new CeraStore(path.join(dir, "copy"));
+  const restored = new CeraStore(path.join(dir, "restored"));
+  const first = await source.saveEntry({ tablet: "demo", text: "first" });
+  await source.saveEntry({ tablet: "demo", text: "second", resolveIds: [first.entry.id] });
+  await source.backup(copy.rootDir);
+  await copy.backup(restored.rootDir, true);
+  assert.equal((await restored.readArchive("demo"))[0].text, "first");
+  assert.equal((await restored.getTablet("demo"))?.entries[0].text, "second");
+  await assert.rejects(copy.backup(source.rootDir, true), /EEXIST/);
+  await fs.appendFile(path.join(copy.archiveDir, "demo.jsonl"), "broken");
+  await assert.rejects(copy.backup(path.join(dir, "other"), true), /Invalid JSON/);
+});

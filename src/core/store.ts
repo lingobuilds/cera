@@ -30,6 +30,7 @@ import {
   measureEntriesChars,
   normalizeForSearch,
   noteDigest,
+  contentDigest,
   parseTabletMarkdown,
   renderMapWire,
   renderSearchWire,
@@ -120,6 +121,42 @@ export class CeraStore {
       await recoverOverflow(this.archivePath(slug), async () => (await this.readTablet(slug))?.rev);
       return fn();
     });
+  }
+
+  // Per-tablet snapshot. Publish the manifest last so partial backups cannot be restored.
+  async backup(directory: string, restore = false): Promise<number> {
+    const manifest = "cera-backup.json";
+    const expected = restore ? JSON.parse(await fs.readFile(path.join(this.rootDir, manifest), "utf8")) : null;
+    if (restore && (expected?.version !== 1 || !Array.isArray(expected.files))) throw new Error("Invalid backup");
+    const target = new CeraStore(directory);
+    const files: { id: string; digest: string }[] = [];
+    const ids = [];
+    for await (const id of this.tabletIds()) ids.push(id);
+    ids.sort();
+    if (restore && JSON.stringify(ids) !== JSON.stringify(expected.files.map((f: { id: string }) => f.id))) {
+      throw new Error("Backup tablet list mismatch");
+    }
+    await fs.mkdir(directory, { mode: 0o700 });
+    await target.ensureDirs();
+    for (const id of ids) {
+      await this.withTabletLock(id, async () => {
+        const md = await fs.readFile(this.tabletPath(id), "utf8");
+        if (parseTabletMarkdown(md, id).id !== id) throw new Error("Unexpected tablet ID");
+        const file = this.archivePath(id);
+        await readAllArchive(file, true);
+        const log = await fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return "";
+          throw error;
+        });
+        const digest = contentDigest(JSON.stringify([md, log]));
+        if (restore && expected.files[files.length].digest !== digest) throw new Error("Backup mismatch for " + id);
+        await writeFileAtomic(target.tabletPath(id), md);
+        if (log) await writeFileAtomic(target.archivePath(id), log);
+        files.push({ id, digest });
+      });
+    }
+    if (!restore) await writeFileAtomic(path.join(directory, manifest), JSON.stringify({ version: 1, files }));
+    return files.length;
   }
 
   async readArchive(id: string, limit = 20): Promise<TabletEntry[]> {

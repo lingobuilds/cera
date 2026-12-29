@@ -54,6 +54,8 @@ Commands:
   cera mcp [--lite]                  Start stdio MCP server, optionally with one initial tool
   cera init [--agents a,b | --all]   Link agents (default: detected only). Flags: --lite, --dry-run, --no-rules, --no-open
   cera unlink [--agents a,b]         Remove cera from selected agents (default: all linked)
+  cera backup <new-directory>        Export tablets, tasks and archives
+  cera restore <backup> <new-home>   Verify and restore into a fresh directory
   cera doctor                        Show detected/linked agents, console status and token stats
   cera ui [--port 4173] [--no-open]  Launch (or focus) the local Cera Console in your browser
   cera map [--agent name] [--q query] [--tablet id] [--cold] [--page n]  Read the map or focus search
@@ -138,6 +140,15 @@ async function main(): Promise<void> {
 
   if (cmd === "help" || cmd === "-h" || cmd === "--help") {
     printHelp();
+    return;
+  }
+
+  if (cmd === "backup" || cmd === "restore") {
+    const restore = cmd === "restore";
+    if (pos.length !== (restore ? 3 : 2)) throw new Error("Use cera backup <new-directory> or cera restore <backup> <new-home>");
+    const source = restore ? new CeraStore(path.resolve(pos[1])) : store;
+    const count = await source.backup(path.resolve(pos[restore ? 2 : 1]), restore);
+    console.log(cmd + " complete, tablets: " + count);
     return;
   }
 
