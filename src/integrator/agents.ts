@@ -461,7 +461,7 @@ export async function verifyMcpConnection(opts: {
     stderr: "pipe",
     env: { ...(opts.env || process.env), CERA_HOME: tempHome, CERA_KEY_FILE: "" } as Record<string, string>,
   });
-  const client = new Client({ name: "cera-console-verifier", version: "0.1.1" });
+  const client = new Client({ name: "cera-console-verifier", version: "0.1.2" });
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {

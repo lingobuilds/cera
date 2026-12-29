@@ -10,7 +10,7 @@ import { entryPreview, renderTabletWire } from "../core/format.js";
 export function createCeraMcpServer(store = new CeraStore(), lite = false, identity?: string): McpServer {
   const server = new McpServer({
     name: "cera",
-    version: "0.1.1",
+    version: "0.1.2",
   });
 
   function caller(value?: string) {

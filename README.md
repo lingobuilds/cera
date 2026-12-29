@@ -43,7 +43,7 @@ Run `npm run build` and then `node scripts/measure-memory.mjs` three times from 
 
 See [comparison and scale results](CERA-COMPARISON.md) (Turkish). Run `node scripts/scale-memory.mjs` after building for the seven-client check.
 
-## Optional encrypted storage (source build)
+## Optional encrypted storage
 
 Run `cera encrypt <new-home> <new-key-file>` from a plaintext home with other writers paused. Choose a new directory and a new file in an existing private directory outside both homes. This copies tablets, tasks and archives. The source, prior logs and backups remain untouched. The copy starts with fresh usage statistics and activity.
 
@@ -54,15 +54,15 @@ Back up the key separately. Losing it makes the encrypted data inaccessible. Set
 - Use `cera backup <new-directory>` to export active tablets, tasks and archives. Each tablet is locked separately. Pause writers for a single point in time. Metrics, caches and agent settings are excluded.
 - Use `cera restore <backup> <new-home>` with a trusted backup. Restore checks the manifest and refuses existing destinations. Only use the new directory as `CERA_HOME` after the command succeeds. A failed operation may leave an incomplete directory. Keep the original files.
 - Non-ASCII names get a readable prefix and stable suffix. Use the returned ID for links. Older IDs remain accessible by their exact stored name. Review earlier collisions manually before separating mixed notes.
-- Activity rotates at 4 MiB with one previous file. Lifetime metrics keep existing agents and group additional names after 256 under `(other)`. The source build indexes keywords, links and note references in \`.search\`. The first search reads the archive. Later searches check file metadata and inspect matching blocks of up to 32 notes. An archive change rebuilds its index. Common terms may match every block. Semantic ranking still examines all candidate notes. Encrypted homes also encrypt their indexes.
+- Activity rotates at 4 MiB with one previous file. Lifetime metrics keep existing agents and group additional names after 256 under `(other)`. Cera indexes keywords, links and note references in \`.search\`. The first search reads the archive. Later searches check file metadata and inspect matching blocks of up to 32 notes. An archive change rebuilds its index. Common terms may match every block. Semantic ranking still examines all candidate notes. Encrypted homes also encrypt their indexes.
 
 ## Quick Start (1-time setup)
 
 ```bash
-# Download the prebuilt v0.1.1 release tarball and install globally
+# Download the prebuilt v0.1.2 release tarball and install globally
 # (On Windows PowerShell 5.1, use `curl.exe -fLO ...`)
-curl -fLO https://github.com/lingobuilds/cera/releases/download/v0.1.1/cera-memory-0.1.1.tgz
-npm install -g ./cera-memory-0.1.1.tgz
+curl -fLO https://github.com/lingobuilds/cera/releases/download/v0.1.2/cera-memory-0.1.2.tgz
+npm install -g ./cera-memory-0.1.2.tgz
 
 # 1. Auto-detect and link all installed AI agents (offers to open the console)
 cera init
