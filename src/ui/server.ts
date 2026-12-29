@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -61,6 +62,7 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
 export interface UiServerHandle {
   url: string;
   port: number;
+  headers: Record<string, string>;
   close: () => Promise<void>;
 }
 
@@ -130,9 +132,13 @@ export async function findRunningUiServer(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const base = parsed.url.replace(/\/$/, "");
+    const page = await fetch(base, { signal: controller.signal, redirect: "error" });
+    const token = (await page.text()).match(/name="cera-session" content="([a-f0-9]{64})"/)?.[1];
+    if (!token) return null;
     const res = await fetch(`${parsed.url.replace(/\/$/, "")}/api/state`, {
       signal: controller.signal,
-      headers: { Accept: "application/json" },
+      redirect: "error", headers: { "X-Cera-Session": token },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as { home?: unknown };
@@ -192,19 +198,35 @@ export async function startUiServer(opts: {
   const publicDir = path.resolve(__dirname, "../../public");
   const indexHtmlPath = path.join(publicDir, "index.html");
 
+  const session = randomBytes(32).toString("hex");
+  let verifying = false;
   const server = http.createServer(async (req, res) => {
     try {
+      const authority = `${host}:${req.socket.localPort}`;
+      if (req.headers.host !== authority || (req.headers.origin !== undefined &&
+          req.headers.origin !== `http://${authority}`)) {
+        return sendJson(res, 403, { error: "Invalid console origin" });
+      }
+      res.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      res.setHeader("X-Content-Type-Options", "nosniff");
       const urlObj = new URL(req.url || "/", `http://${host}`);
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
 
+      if (pathname.startsWith("/api/")) {
+        if (req.headers["x-cera-session"] !== session) return sendJson(res, 403, { error: "Reload the console" });
+        if (method !== "GET" && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+          return sendJson(res, 415, { error: "Expected application/json" });
+        }
+      }
       if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
         const html = await fs.readFile(indexHtmlPath, "utf8");
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
         });
-        res.end(html);
+        res.end(html.replace("<head>", `<head><meta name="cera-session" content="${session}">`));
         return;
       }
 
@@ -381,12 +403,14 @@ export async function startUiServer(opts: {
           if (!target) return sendJson(res, 404, { error: "Unknown agent" });
           agentId = target.id;
         }
+        if (verifying) return sendJson(res, 429, { error: "Verification already running" });
+        verifying = true;
         const report = await verifyMcpConnection({
           agentId,
           cliEntryAbsPath: opts.cliEntryAbsPath,
           home: opts.agentHome,
           env: opts.agentEnv,
-        });
+        }).finally(() => { verifying = false; });
         sendJson(res, 200, report);
         return;
       }
@@ -426,6 +450,7 @@ export async function startUiServer(opts: {
   return {
     url,
     port: actualPort,
+    headers: { "X-Cera-Session": session, "Content-Type": "application/json" },
     close: async () => {
       if (closed) return;
       closed = true;

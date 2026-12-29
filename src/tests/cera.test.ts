@@ -257,7 +257,11 @@ test("local Wax Tablet Console UI serves HTML and JSON state cleanly", async () 
     const html = await htmlRes.text();
     assert.match(html, /warm memory tablets/i);
 
-    const stateRes = await fetch(`${ui.url}/api/state`);
+    assert.ok(html.includes(ui.headers["X-Cera-Session"]));
+    assert.equal((await fetch(ui.url + "/api/state")).status, 403);
+    assert.equal((await fetch(ui.url + "/api/state", { headers: { ...ui.headers, Origin: "https://example.org" } })).status, 403);
+    assert.equal((await fetch(ui.url + "/api/save", { method: "POST", headers: { ...ui.headers, "Content-Type": "text/plain" } })).status, 415);
+    const stateRes = await fetch(`${ui.url}/api/state`, { headers: ui.headers });
     assert.equal(stateRes.status, 200);
     const data = (await stateRes.json()) as { tablets: Array<{ id: string }> };
     assert.equal(data.tablets.length, 1);
@@ -280,7 +284,7 @@ test("UTF-8 survives split request chunks and the old 220-character boundary", a
   const bytes = Buffer.from(JSON.stringify({ tablet: "demo", text: prefix + "🧭!" }));
   const split = bytes.indexOf("İ") + 1;
   await new Promise<void>((resolve, reject) => {
-    const req = http.request(ui.url + "/api/save", { method: "POST" }, res => {
+    const req = http.request(ui.url + "/api/save", { method: "POST", headers: ui.headers }, res => {
       res.resume();
       res.on("end", resolve);
     });
@@ -500,7 +504,7 @@ test("console /api/agents/verify validates agent IDs and verifies linked configs
 
   const coreRes = await fetch(`${ui.url}/api/agents/verify`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: ui.headers,
     body: JSON.stringify({}),
   });
   assert.equal(coreRes.status, 200);
@@ -511,21 +515,21 @@ test("console /api/agents/verify validates agent IDs and verifies linked configs
 
   const missingRes = await fetch(`${ui.url}/api/agents/verify`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: ui.headers,
     body: JSON.stringify({ id: "nonexistent" }),
   });
   assert.equal(missingRes.status, 404);
 
   const linkRes = await fetch(`${ui.url}/api/agents/toggle`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: ui.headers,
     body: JSON.stringify({ id: "cursor", enable: true }),
   });
   assert.equal(linkRes.status, 200);
 
   const linkedRes = await fetch(`${ui.url}/api/agents/verify`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: ui.headers,
     body: JSON.stringify({ id: "cursor" }),
   });
   assert.equal(linkedRes.status, 200);
@@ -820,18 +824,18 @@ test("console search includes archived notes and tasks without inflating usage",
   await store.addHandoff({ tablet, task: "Ödemeler", from: "console", to: "codex" });
   const server = await startUiServer({ store, cliEntryAbsPath: DIST_CLI, agentHome: dir, port: 0 });
   t.after(async () => { await server.close(); await fs.rm(dir, { recursive: true, force: true }); });
-  const response = await fetch(server.url + "/api/search?q=odeme");
+  const response = await fetch(server.url + "/api/search?q=odeme", { headers: server.headers });
   const { hits } = await response.json() as { hits: { source: string }[] };
   assert.deepEqual(hits.map(hit => hit.source).sort(), ["archive", "handoff"]);
   assert.equal((await store.getStats()).totalCalls, 3);
   for (let i = 0; i < 21; i++) await store.saveEntry({ tablet, text: "Sayfa " + i });
   const url = server.url + "/api/search?q=sayfa";
-  const a = await (await fetch(url)).json();
-  const b = await (await fetch(url + "&page=2")).json();
+  const a = await (await fetch(url, { headers: server.headers })).json();
+  const b = await (await fetch(url + "&page=2", { headers: server.headers })).json();
   assert.equal(a.hasMore, true);
   assert.equal(b.hasMore, false);
   assert.equal(new Set([...a.hits, ...b.hits].map(h => h.entryId)).size, 21);
-  assert.equal((await fetch(url + "&page=0")).status, 400);
+  assert.equal((await fetch(url + "&page=0", { headers: server.headers })).status, 400);
   assert.equal((await store.getStats()).totalCalls, 24);
 });
 

@@ -92,7 +92,10 @@ function onAction(element, eventName, run) {
 }
 
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const res = await fetch(path, { ...opts, headers: {
+    "Content-Type": "application/json",
+    "X-Cera-Session": document.querySelector('meta[name="cera-session"]').content,
+  } });
   const json = await res.json();
   if (!res.ok) throw new Error(json.error || "Request failed");
   return json;

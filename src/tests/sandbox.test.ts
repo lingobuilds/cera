@@ -94,7 +94,7 @@ test("seven independent MCP processes share a sandbox, rotate tasks and recover 
     assert.ok(opened.includes(mine));
     assert.match(await call(i, "cera_handoff", { tablet, from: agent, doneId: mine }), /^DONE/);
   }));
-  const state = await (await fetch(ui.url + "/api/state?activity=300")).json();
+  const state = await (await fetch(ui.url + "/api/state?activity=300", { headers: ui.headers })).json();
   assert.equal(state.home, env.CERA_HOME);
   assert.equal(state.tablets[0].rev, sent.size + 2 * targets.length);
   assert.equal(state.tablets[0].handoffs.filter((h: { status: string }) => h.status === "done").length, 7);
