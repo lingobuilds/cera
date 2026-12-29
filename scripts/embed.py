@@ -1,6 +1,7 @@
 """Score notes locally with multilingual MiniLM. Only content hashes and vectors are cached."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -9,6 +10,7 @@ import numpy as np
 import onnxruntime as ort
 from tokenizers import Tokenizer
 
+os.umask(0o077)
 root = Path(sys.argv[1])
 db = sqlite3.connect(sys.argv[2], timeout=10)
 db.execute("CREATE TABLE IF NOT EXISTS vectors (key BLOB PRIMARY KEY, vector BLOB NOT NULL)")

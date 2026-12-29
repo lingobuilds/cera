@@ -37,14 +37,14 @@ export async function withFileLock<T>(
   lockFilePath: string,
   fn: () => Promise<T>
 ): Promise<T> {
-  await fs.mkdir(path.dirname(lockFilePath), { recursive: true });
+  await fs.mkdir(path.dirname(lockFilePath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
 
   while (true) {
     let handle;
     try {
-      handle = await fs.open(lockFilePath, "wx");
+      handle = await fs.open(lockFilePath, "wx", 0o600);
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       // Windows can still have a delete-pending handle after another writer released the lock.
@@ -93,9 +93,9 @@ export async function withFileLock<T>(
  * Atomic temp-file write + rename with Windows EPERM/EBUSY retry handling.
  */
 export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmpPath, content, "utf8");
+  await fs.writeFile(tmpPath, content, { mode: 0o600, flag: "wx" });
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < 8; attempt++) {

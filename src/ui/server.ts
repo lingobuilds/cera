@@ -87,8 +87,8 @@ function getUiSessionPath(storeRootDir: string): string {
 
 async function writeUiSession(storeRootDir: string, info: UiSessionInfo): Promise<void> {
   try {
-    await fs.mkdir(storeRootDir, { recursive: true });
-    await fs.writeFile(getUiSessionPath(storeRootDir), JSON.stringify(info, null, 2), "utf8");
+    await fs.mkdir(storeRootDir, { recursive: true, mode: 0o700 });
+    await fs.writeFile(getUiSessionPath(storeRootDir), JSON.stringify(info, null, 2), { mode: 0o600 });
   } catch {
     // Best-effort runtime discovery file; never block server startup.
   }

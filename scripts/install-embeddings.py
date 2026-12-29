@@ -7,6 +7,7 @@ import sys
 import urllib.request
 import venv
 
+os.umask(0o077)
 root = Path(os.getenv("CERA_MODEL_DIR") or Path.home() / ".cache" / "cera" / "minilm")
 root.mkdir(parents=True, exist_ok=True)
 url = "https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2/resolve/2c4055b12046f11709e9df2c122e59ffbdc2f900/"

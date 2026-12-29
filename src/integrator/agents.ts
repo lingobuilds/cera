@@ -266,7 +266,7 @@ async function backupOnce(filePath: string): Promise<void> {
   if (!(await exists(filePath))) return;
   const bak = `${filePath}.cera.bak`;
   if (!(await exists(bak))) {
-    await fs.copyFile(filePath, bak);
+    await fs.writeFile(bak, await fs.readFile(filePath), { flag: "wx", mode: 0o600 });
   }
 }
 

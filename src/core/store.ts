@@ -95,9 +95,9 @@ export class CeraStore {
 
   async ensureDirs(): Promise<void> {
     await Promise.all([
-      fs.mkdir(this.tabletsDir, { recursive: true }),
-      fs.mkdir(this.archiveDir, { recursive: true }),
-      fs.mkdir(this.locksDir, { recursive: true }),
+      fs.mkdir(this.tabletsDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.archiveDir, { recursive: true, mode: 0o700 }),
+      fs.mkdir(this.locksDir, { recursive: true, mode: 0o700 }),
     ]);
   }
 

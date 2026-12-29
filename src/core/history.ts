@@ -16,7 +16,7 @@ function verifyRow<T>(row: T): T {
 // Caller holds the matching lock. Never join a new row to a valid or torn final line.
 export async function appendRows(file: string, rows: unknown[], targetRev?: number, revisions = 1): Promise<void> {
   if (!rows.length) return;
-  const handle = await fs.open(file, "a+");
+  const handle = await fs.open(file, "a+", 0o600);
   try {
     const { size } = await handle.stat();
     const last = Buffer.alloc(1);
