@@ -42,6 +42,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
 }
 
 const STATIC_MIME: Record<string, string> = {
+  ".woff2": "font/woff2",
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
