@@ -89,19 +89,35 @@ export async function withFileLock<T>(
   }
 }
 
+// Windows does not support opening directory handles through fs.open.
+export async function syncParent(file: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const dir = await fs.open(path.dirname(file), "r");
+  try { await dir.sync(); } finally { await dir.close(); }
+}
+
 /**
  * Atomic temp-file write + rename with Windows EPERM/EBUSY retry handling.
  */
 export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmpPath, content, { mode: 0o600, flag: "wx" });
+  const handle = await fs.open(tmpPath, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(content, "utf8");
+      await handle.sync();
+    } finally { await handle.close(); }
+  } catch (error) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw error;
+  }
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
       await fs.rename(tmpPath, filePath);
-      return;
+      return syncParent(filePath);
     } catch (err: unknown) {
       lastErr = err;
       const code = (err as NodeJS.ErrnoException)?.code;

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import type { TabletEntry } from "./types.js";
-import { writeFileAtomic } from "./lock.js";
+import { syncParent, writeFileAtomic } from "./lock.js";
 import { noteDigest } from "./format.js";
 
 function verifyRow<T>(row: T): T {
@@ -29,6 +29,8 @@ export async function appendRows(file: string, rows: unknown[], targetRev?: numb
       await writeFileAtomic(file + ".pending", JSON.stringify({ size, data, targetRev, revisions }));
     }
     await handle.appendFile(data, "utf8");
+    await handle.sync();
+    if (!size) await syncParent(file);
   } finally {
     await handle.close();
   }
@@ -72,7 +74,10 @@ export async function recoverOverflow(file: string, currentRev: () => Promise<nu
     const suffix = Buffer.alloc(length);
     const { bytesRead } = await handle.read(suffix, 0, length, size);
     if (bytesRead !== length || !suffix.equals(bytes.subarray(0, length))) throw conflict;
-    if (rev !== targetRev && length) await handle.truncate(size);
+    if (rev !== targetRev && length) {
+      await handle.truncate(size);
+      await handle.sync();
+    }
   } finally {
     await handle.close();
   }
