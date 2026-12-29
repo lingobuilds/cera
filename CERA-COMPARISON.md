@@ -1,36 +1,38 @@
-# Cera v0.1.1 · Token tasarrufu ve ölçek testi
+# Cera v0.1.1 · Token savings and scale tests
 
-## Aynı projeyi tekrar kontrol etmenin maliyeti
+## How much does it cost to check the same project repeatedly?
 
-**Cera Lite, 10 kontrolde 10.448 yerine 569 MCP tokenı kullandı (%94,6 azalma).** Karşılaştırma aynı Cera sürümünde her kontrolde haritayı okuyup tableti açan yöntemle yapıldı. Haritayı her seferinde okuyup tableti yalnızca ilk okumada ve revizyon değiştiğinde açan yönteme göre azalma **%90,0** oldu.
+**Over 10 checks, Cera Lite used 569 MCP tokens instead of 10,448, a 94.6% reduction.** The baseline fetched the map and opened the tablet on every check using the same version of Cera. Compared with fetching the map every time and opening the tablet only on the first check or after a revision change, Lite used **90.0% fewer tokens**.
 
-Türkçe test ortamında 30 proje ve 12 görev vardı. Betik aynı projeyi 10 kez kontrol etti, 4. ve 8. kontrollerden önce kararı güncelledi. İlk okumada tercihin, son kararın ve ilk görevin, sonraki okumalarda iki güncellemenin yanıtta bulunduğunu doğruladı.
+The Turkish-language test environment contained 30 projects and 12 tasks. The script checked one project 10 times, updating a decision before checks 4 and 8. It verified that the first response included the preference, latest decision and first assigned task. It also checked that subsequent responses reflected both updates.
 
-| Yöntem | İlk kontrol | 10 kontrol | 10 kontrol + 1 kayıt |
+| Strategy | First check | 10 checks | 10 checks + 1 save |
 |---|---:|---:|---:|
-| Her seferinde harita ve tablet | 1.459 | 10.448 | 10.487 |
-| Harita ve revizyon değişince tablet | 1.459 | 5.686 | 5.727 |
-| Standart özet ve değişiklikler | 612 | 912 | **952** |
-| Lite özet ve değişiklikler | **269** | **569** | 1.120 |
+| Map + open every time | 1,459 | 10,448 | 10,487 |
+| Map every time, open on revision change | 1,459 | 5,686 | 5,727 |
+| Standard brief + changes | 612 | 912 | **952** |
+| Lite brief + changes | **269** | **569** | 1,120 |
 
-Her hücre üç koşunun ortanca token sayısını gösterir. İlk kontrol 10 kontrole dahildir. Tasarruf oranı, iki ortanca arasındaki farkın karşılaştırılan yöntemin ortancasına bölünmesiyle hesaplandı. Örneğin `(10.448 − 569) / 10.448 × 100 ≈ %94,6`.
+Each cell shows the median token count across three runs. The 10 checks include the first check. To calculate savings, divide the difference between the two medians by the baseline median. For example, `(10,448 − 569) / 10,448 × 100 ≈ 94.6%`.
 
-Özetler tam okumadan daha az ayrıntı taşır. Kayıt eklenen senaryoda standart mod daha az token kullandı çünkü Lite diğer araçları açarken araç listesini yeniden yükledi. Sayım `o200k_base` ile araç listelerini, çağrı adlarını, JSON parametrelerini ve metin yanıtlarını kapsar. Modelin ürettiği yanıt, fatura ve kota tüketimi ölçülmedi.
+Briefs contain less detail than full reads. When the client also saved a note, standard mode used fewer tokens because Lite had to reload the tool list to access the remaining tools.
 
-[Üç koşunun ham sonuçları](CERA-SANDBOX.md) · [Ölçüm betiği](scripts/measure-memory.mjs) · [v0.1.1 kaynak kodu](https://github.com/lingobuilds/cera/tree/v0.1.1)
+The counts use `o200k_base` and include tool lists, tool names, JSON arguments and text replies. The test did not measure the model's generated response, billing or quota usage.
 
-Tekrarlamak için v0.1.1 kaynak dizininde `npm ci` ve `npm run build` çalıştırın. Ardından `node scripts/measure-memory.mjs` komutunu ek argüman vermeden üç kez çalıştırın. Rastgele kayıt kimlikleri küçük farklar yaratabilir.
+[Raw results from all three runs](CERA-SANDBOX.md) · [Measurement script](scripts/measure-memory.mjs) · [v0.1.1 source code](https://github.com/lingobuilds/cera/tree/v0.1.1)
 
-## Yedi istemciyle değişmeyen notları izleme
+To reproduce the results, run `npm ci` and `npm run build` in a v0.1.1 checkout. Then run `node scripts/measure-memory.mjs` three times without arguments. Random record IDs can cause small variations.
 
-Yedi MCP istemcisinin her biri kendi 12 notunu ilk kez kimlikleriyle okudu. Sonraki dokuz kontrolde aynı notlar değişmedi. [Ölçek betiği](scripts/scale-memory.mjs) ilk okumayı iki yönteme de ekledi. Tam okuma için revizyonsuz yanıtın ölçülen maliyetini dokuz kez saydı. İzleme için dokuz gerçek `since` çağrısının her birinde `=` yanıtını doğruladı.
+## Watching unchanged notes with seven clients
 
-| Doğrulanan not | Arşivde | Tam okuma (token) | İzleme (token) | Okuma tasarrufu |
+Each of seven MCP clients first fetched its own set of 12 notes by ID. The notes stayed unchanged for the next nine checks. The [scale test script](scripts/scale-memory.mjs) included the initial read in both totals. For full reads, it counted the measured cost of a response without a revision nine more times. For watches, it made nine actual calls with `since` and verified that each returned `=`.
+
+| Notes verified | Archived | Full reads (tokens) | Watches (tokens) | Read savings |
 |---:|---:|---:|---:|---:|
-| 100/100 | 84 | 24.990 | 4.794 | %80,8 |
-| 1.000/1.000 | 985 | 24.961 | 4.810 | %80,7 |
-| 10.000/10.000 | 9.986 | 24.878 | 4.763 | **%80,9** |
+| 100/100 | 84 | 24,990 | 4,794 | 80.8% |
+| 1,000/1,000 | 985 | 24,961 | 4,810 | 80.7% |
+| 10,000/10,000 | 9,986 | 24,878 | 4,763 | **80.9%** |
 
-Bu tablo yedi istemcinin toplam okuma maliyetini gösterir. Yazma çağrıları ve araç şemaları hariçtir. Betik tüm notların kimliklerini, metinlerini ve revizyonlarını kontrol etti. Ayrıca v0.1.1 için yerel otomatik testlerin tamamı geçti (**55/55**).
+The totals cover reads across all seven clients and exclude writes and tool schemas. The script verified the ID, text and revision of every note. All local automated tests for v0.1.1 also passed (**55/55**).
 
-Ölçek testini tekrarlamak için derlemeden sonra `node scripts/scale-memory.mjs` çalıştırın.
+To reproduce the scale test, run `node scripts/scale-memory.mjs` after building.
