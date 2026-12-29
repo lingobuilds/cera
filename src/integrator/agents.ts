@@ -271,6 +271,12 @@ function editToml(raw: string, cmd?: { command: string; args: string[] }): strin
       }
     }
   } else {
+    // A remote entry becomes a local one. Codex rejects or misreads both together.
+    for (const field of root?.body ?? []) {
+      if (!["url", "bearer_token_env_var", "http_headers", "env_http_headers"].includes(String(getStaticTOMLValue(field.key)[0]))) continue;
+      const end = raw.indexOf("\n", field.range[1]);
+      edits.push({ range: [field.range[0], end < 0 ? raw.length : end + 1], text: "" });
+    }
     const missing: string[] = [];
     for (const [key, value] of Object.entries(cmd)) {
       const field = root?.body.find(k => k.key.keys.length === 1 && getStaticTOMLValue(k.key)[0] === key);
@@ -317,6 +323,11 @@ async function backupUserFile(file: string, hasCera: boolean): Promise<void> {
   const original = `${file}.cera.bak`;
   const isOriginal = !hasCera && !(await exists(original));
   const backup = isOriginal ? original : `${file}.cera.latest.bak`;
+  const real = await fs.realpath(file);
+  if ([original, `${file}.cera.latest.bak`].includes(path.join(path.dirname(file), path.basename(real))) &&
+      path.dirname(real) === await fs.realpath(path.dirname(file))) {
+    throw new Error(`${file} links to Cera's own backup. File left unchanged.`);
+  }
   await fs.rm(backup, { force: true }); // Copying would write through a symbolic link.
   await fs.copyFile(file, backup, fs.constants.COPYFILE_EXCL);
 }
@@ -348,11 +359,11 @@ async function resolveUserFile(file: string): Promise<string> {
  */
 async function writeUserFile(file: string, content: string, previous: string | undefined): Promise<void> {
   const real = await resolveUserFile(file);
-  await fs.mkdir(path.dirname(real), { recursive: true });
+  await fs.mkdir(path.dirname(real), { recursive: true, mode: 0o700 });
   const mode = await fs.stat(real).then(s => s.mode & 0o777, () => undefined);
   const tmp = `${real}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    await fs.writeFile(tmp, content, { encoding: "utf8", flag: "wx", mode: mode ?? 0o666 });
+    await fs.writeFile(tmp, content, { encoding: "utf8", flag: "wx", mode: mode ?? 0o600 });
     if (mode !== undefined) await fs.chmod(tmp, mode); // The umask may have narrowed it.
     for (let attempt = 1; ; attempt++) {
       // The agent itself may save its settings meanwhile. Its change wins and the user can retry.

@@ -81,3 +81,36 @@ test("linking replaces a remote cera entry instead of mixing both transports", a
   const { cera } = JSON.parse(await fs.readFile(target.configPath, "utf8")).mcpServers;
   assert.deepEqual(Object.keys(cera).sort(), ["args", "command", "env"]);
 });
+
+test("a config that links to Cera's own backup is refused, not destroyed", { skip: process.platform === "win32" }, async t => {
+  const dir = await temp(t);
+  const target = getAgentTargets(dir, {}).find(a => a.id === "cursor")!;
+  await fs.mkdir(path.dirname(target.configPath), { recursive: true });
+  const backup = target.configPath + ".cera.latest.bak";
+  await fs.writeFile(backup, '{"mcpServers":{"cera":{"command":"x"},"mine":{"command":"y"}}}');
+  await fs.symlink(backup, target.configPath);
+  await assert.rejects(linkAgent(target, "/x/cli.js"), /backup/);
+  assert.match(await fs.readFile(target.configPath, "utf8"), /"mine"/);
+});
+
+test("new config files are private", { skip: process.platform === "win32" }, async t => {
+  const dir = await temp(t);
+  const target = getAgentTargets(dir, {}).find(a => a.id === "cursor")!;
+  await linkAgent(target, "/x/cli.js");
+  assert.equal((await fs.stat(target.configPath)).mode & 0o777, 0o600);
+  assert.equal((await fs.stat(path.dirname(target.configPath))).mode & 0o777, 0o700);
+});
+
+test("linking Codex replaces a remote cera entry", async t => {
+  const dir = await temp(t);
+  const target = getAgentTargets(dir, {}).find(a => a.id === "codex")!;
+  await fs.mkdir(path.dirname(target.configPath), { recursive: true });
+  for (const end of ["\n", "", "\n\n[features]\na = true\n"]) {
+    await fs.writeFile(target.configPath, `[mcp_servers.cera]\nenabled = true\nurl = "http://localhost:9000"${end}`);
+    await linkAgent(target, "/x/cli.js");
+    const raw = await fs.readFile(target.configPath, "utf8");
+    assert.doesNotMatch(raw, /url/);
+    assert.match(raw, /^\[mcp_servers\.cera\]\nenabled = true\n+command = .+\nargs = .+\n/);
+    if (end.includes("features")) assert.match(raw, /\[features\]\na = true/);
+  }
+});
