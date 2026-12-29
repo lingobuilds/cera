@@ -267,7 +267,7 @@ test("local Wax Tablet Console UI serves HTML and JSON state cleanly", async () 
     const html = await htmlRes.text();
     assert.match(html, /warm memory tablets/i);
 
-    assert.ok(html.includes(ui.headers["X-Cera-Session"]));
+    assert.ok(!html.includes(ui.headers["X-Cera-Session"]));
     assert.equal((await fetch(ui.url + "/api/state")).status, 403);
     assert.equal((await fetch(ui.url + "/api/state", { headers: { ...ui.headers, Origin: "https://example.org" } })).status, 403);
     assert.equal((await fetch(ui.url + "/api/save", { method: "POST", headers: { ...ui.headers, "Content-Type": "text/plain" } })).status, 415);

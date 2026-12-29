@@ -1,10 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { CeraStore } from "../core/store.js";
+import { writeFileAtomic } from "../core/lock.js";
 import { estimateTokens, MAX_TABLET_ACTIVE_CHARS, renderTabletWire } from "../core/format.js";
 import {
   AgentId,
@@ -62,6 +63,8 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
 
 export interface UiServerHandle {
   url: string;
+  /** Private link that carries the session in its fragment. Treat it like a password. */
+  openUrl: string;
   port: number;
   headers: Record<string, string>;
   close: () => Promise<void>;
@@ -72,6 +75,7 @@ export interface UiSessionInfo {
   port: number;
   pid: number;
   startedAt: string;
+  token: string;
 }
 
 const LOCAL_UI_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/?$/;
@@ -81,6 +85,26 @@ function normalizePathForCompare(p: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const SESSION_RE = /^[a-f0-9]{64}$/;
+const NONCE_RE = /^[a-f0-9]{32}$/;
+
+/** The page itself is public. Only this link, or the owner-only ui.json, carries the session. */
+export function consoleLink(info: { url: string; token: string }): string {
+  return `${info.url.replace(/\/$/, "")}/#${info.token}`;
+}
+
+function sameSecret(given: unknown, expected: string): boolean {
+  if (typeof given !== "string") return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Lets the CLI recognise its own console without sending the session to whatever owns the port.
+function sessionProof(token: string, nonce: string, home: string): string {
+  return createHmac("sha256", token).update(nonce + "\n" + normalizePathForCompare(home)).digest("hex");
+}
+
 function getUiSessionPath(storeRootDir: string): string {
   return path.join(storeRootDir, "ui.json");
 }
@@ -88,7 +112,8 @@ function getUiSessionPath(storeRootDir: string): string {
 async function writeUiSession(storeRootDir: string, info: UiSessionInfo): Promise<void> {
   try {
     await fs.mkdir(storeRootDir, { recursive: true, mode: 0o700 });
-    await fs.writeFile(getUiSessionPath(storeRootDir), JSON.stringify(info, null, 2), { mode: 0o600 });
+    // Replace rather than rewrite, so a file left by an older version cannot keep wider permissions.
+    await writeFileAtomic(getUiSessionPath(storeRootDir), JSON.stringify(info, null, 2));
   } catch {
     // Best-effort runtime discovery file; never block server startup.
   }
@@ -124,7 +149,9 @@ export async function findRunningUiServer(
     typeof parsed.url !== "string" ||
     !LOCAL_UI_URL_RE.test(parsed.url) ||
     typeof parsed.port !== "number" ||
-    typeof parsed.pid !== "number"
+    typeof parsed.pid !== "number" ||
+    typeof parsed.token !== "string" ||
+    !SESSION_RE.test(parsed.token)
   ) {
     await fs.unlink(sessionPath).catch(() => undefined);
     return null;
@@ -134,26 +161,19 @@ export async function findRunningUiServer(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const base = parsed.url.replace(/\/$/, "");
-    const page = await fetch(base, { signal: controller.signal, redirect: "error" });
-    const token = (await page.text()).match(/name="cera-session" content="([a-f0-9]{64})"/)?.[1];
-    if (!token) return null;
-    const res = await fetch(`${parsed.url.replace(/\/$/, "")}/api/state`, {
-      signal: controller.signal,
-      redirect: "error", headers: { "X-Cera-Session": token },
-    });
+    const nonce = randomBytes(16).toString("hex");
+    const res = await fetch(`${base}/api/proof?nonce=${nonce}`, { signal: controller.signal, redirect: "error" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { home?: unknown };
-    if (
-      typeof data.home !== "string" ||
-      normalizePathForCompare(data.home) !== normalizePathForCompare(storeRootDir)
-    ) {
-      return null;
+    const data = (await res.json()) as { proof?: unknown };
+    if (!sameSecret(data.proof, sessionProof(parsed.token, nonce, storeRootDir))) {
+      throw new Error("Unverified console");
     }
     return {
       url: parsed.url.replace(/\/$/, ""),
       port: parsed.port,
       pid: parsed.pid,
       startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : "",
+      token: parsed.token,
     };
   } catch {
     await fs.unlink(sessionPath).catch(() => undefined);
@@ -164,7 +184,8 @@ export async function findRunningUiServer(
 }
 
 export function openInBrowser(url: string): boolean {
-  if (!LOCAL_UI_URL_RE.test(url)) return false;
+  // A console link is a local console URL plus the session fragment. Nothing else is opened.
+  if (!LOCAL_UI_URL_RE.test(url.replace(/#[a-f0-9]{64}$/, ""))) return false;
   try {
     let child;
     if (process.platform === "win32") {
@@ -174,7 +195,10 @@ export function openInBrowser(url: string): boolean {
         windowsHide: true,
       });
     } else if (process.platform === "darwin") {
-      child = spawn("open", [url], { detached: true, stdio: "ignore" });
+      // Other accounts can read process arguments. Pass the private link on stdin instead.
+      child = spawn("osascript", [], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(`open location "${url}"\n`);
     } else {
       child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
     }
@@ -215,8 +239,16 @@ export async function startUiServer(opts: {
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
 
+      if (method === "GET" && pathname === "/api/proof") {
+        const nonce = urlObj.searchParams.get("nonce") ?? "";
+        if (!NONCE_RE.test(nonce)) return sendJson(res, 400, { error: "Invalid nonce" });
+        return sendJson(res, 200, { proof: sessionProof(session, nonce, opts.store.rootDir) });
+      }
+
       if (pathname.startsWith("/api/")) {
-        if (req.headers["x-cera-session"] !== session) return sendJson(res, 403, { error: "Reload the console" });
+        if (!sameSecret(req.headers["x-cera-session"], session)) {
+          return sendJson(res, 403, { error: "Console session missing or expired. Run 'cera ui' to open the console." });
+        }
         if (method !== "GET" && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
           return sendJson(res, 415, { error: "Expected application/json" });
         }
@@ -227,7 +259,8 @@ export async function startUiServer(opts: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
         });
-        res.end(html.replace("<head>", `<head><meta name="cera-session" content="${session}">`));
+        // Never embed the session here. Any local program or account can request this page.
+        res.end(html);
         return;
       }
 
@@ -445,11 +478,13 @@ export async function startUiServer(opts: {
     port: actualPort,
     pid: process.pid,
     startedAt: new Date().toISOString(),
+    token: session,
   });
 
   let closed = false;
   return {
     url,
+    openUrl: consoleLink({ url, token: session }),
     port: actualPort,
     headers: { "X-Cera-Session": session, "Content-Type": "application/json" },
     close: async () => {
