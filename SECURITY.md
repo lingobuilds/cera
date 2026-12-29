@@ -4,10 +4,12 @@
 
 Cera stores all memory tablets, archives, activity logs, and optional embedding caches locally on your machine (`~/.cera` and `~/.cache/cera/minilm`).
 
-- Keyword search, MCP tool calls, and the local console (`127.0.0.1`) make **no outbound network calls**.
-- Only the optional one-time MiniLM installer (`scripts/install-embeddings.py`) downloads pinned, SHA-256-verified model files from Hugging Face.
-- Active tablets and new archive rows carry SHA-256 integrity checksums to surface unexpected tampering.
-- Treat `~/.cera` and `minilm-v1.sqlite` as private local files.
+- The console serves fonts locally. Its API validates the host, checks supplied origins and requires a per-process session header. Writes require JSON. Local programs can fetch the page and its session value. Keep the console on loopback and use a trusted OS account.
+- Keyword search and inference run locally. The optional MiniLM installer fetches pinned model files and hash-checked Python wheels. The verification command starts a configured process. Review local agent configurations before running it.
+- Cera requests private Unix modes for new directories (0700) and files (0600). Existing permissions and Windows ACLs need separate review. Memory, logs, vectors and backups are unencrypted. Keep them in private storage.
+- SHA-256 checks detect accidental changes on rewritten tablets and new archive rows. Anyone with write access can replace checksums. Legacy records can lack checksums. Invalid JSON lines generate warnings during reads and block backup. Preserve originals before recovering from a trusted copy.
+- Atomic writes and archive appends sync file contents. Directory sync is skipped on Windows. Keep separate backups for device failure.
+- Linked MCP sessions use a configured identity. Unbound clients self-report. Processes sharing a Cera home can access the same files. Use separate accounts and homes for different trust levels.
 
 ## Reporting a vulnerability
 

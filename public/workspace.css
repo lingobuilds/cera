@@ -927,6 +927,9 @@ body[data-view="ledger"] .stage-track { --slide-index: 2; }
 .probe-info p { margin-top: 6px; }
 
 .estimate { max-width: 420px; font-size: 13px; text-align: center; }
+.benchmark summary { color: #edd199; }
+.estimate p { margin: 6px auto; line-height: 1.45; }
+#mcpMeter { font-size: 12px; color: #d3dfed; }
 .estimate summary { cursor: pointer; font-weight: 600; }
 
 .sky { background: radial-gradient(closest-side, #40556b80, transparent); }

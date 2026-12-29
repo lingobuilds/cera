@@ -6,19 +6,30 @@
 
 Each project has a **wax tablet** (`~/.cera/tablets/*.md`) with a short active section and a searchable archive.
 
+**94.6% fewer MCP tokens in a repeated-read benchmark.** Over ten checks of one project with two updates, Lite briefs used **569 tokens** compared with **10,448** for fetching the map and opening the tablet each time. [See the workload and all four strategies](#measured-token-cost).
+
 ![Cera Console — Memory workspace](docs/console-memory.png)
 
 ![Cera Console — 7-agent orbit](docs/console-agents.png)
 
 ---
 
-## What does it cost?
+## Measured token cost
 
-Cera uses four MCP tools and local Markdown and JSONL files. Keyword search needs no model or API key. The first read returns a short index. Ask for another page or search for a source when you need it.
+We measured four ways to read the same Cera project in a Turkish sandbox with 30 projects and 12 tasks. The test checked the preference, latest decision, first assigned task and two updates. A brief returns selected context. Open the tablet when you need more detail.
 
-For a known project, one `cera_map` call with `tablet` and `agent` returns a brief. In a Turkish sandbox with 30 projects and 12 tasks, a lite brief including tool definition, name, arguments and reply took 251 tokens. Ten checks with two updates took 548 tokens total. The [sandbox report](CERA-SANDBOX.md) (Turkish) lists workloads and comparison costs. Small projects can cost less to read directly.
+| Strategy | First check | 10 checks | 10 checks + 1 save |
+|---|---:|---:|---:|
+| Map + open every time | 1,459 | 10,448 | 10,487 |
+| Map every time, open on revision change | 1,459 | 5,686 | 5,727 |
+| Standard brief + changes | 612 | 912 | **952** |
+| Lite brief + changes | **269** | **569** | 1,120 |
 
-The console and `cera doctor` count JSON arguments and text replies of completed MCP calls locally with `o200k_base`. These totals exclude schemas, protocol envelopes and failed calls. The percentage in Usage still models a full-memory alternative with assumed costs. Client caching, provider billing and rate limits can differ.
+Each cell is the median of three runs with `o200k_base`. Counts include tool definitions, names, JSON arguments and text replies. Lite used **90.0% fewer tokens** than revision-aware map + open for ten checks. Standard cost less when the client also saved a note because Lite had to load the remaining tools.
+
+Run `npm run build` and then `node scripts/measure-memory.mjs` three times from a source checkout. Random IDs cause small variations. [Raw runs and scale checks](CERA-SANDBOX.md) are available in Turkish. Small projects can cost less to read directly.
+
+**Your usage.** The console and `cera doctor` count arguments and replies from successful MCP calls locally, excluding tool schemas and protocol envelopes. The all-time savings percentage estimates a full-memory alternative using assumed costs. Neither number measures provider billing, quota or client caching.
 
 ---
 
@@ -27,12 +38,21 @@ The console and `cera doctor` count JSON arguments and text replies of completed
 - Pass an array of 1–128 strings as `text` to `cera_save` for one tablet. The whole batch commits under one lock. Each string gets a revision and an ID in input order. A repeated batch appends again. Single-note retry handling is unchanged.
 - Use `cera_map({tablet, agent, q: [id1, id2]})` to fetch full notes by bare ID, including archived notes. The reply contains `rev`, ordered `items` (null for missing IDs) and a `watch` handle for named agents. Keep the IDs and original items.
 - Poll `cera_map({agent, q: watch, since: rev})` only while the prior data is available. `=` means unchanged. Otherwise update the revision and apply `delta` by zero-based index or replace the list with `items`. This checks only those IDs. Use the tablet brief for new notes. Omit `since` to reload the full list. After a restart or eviction from the 64-entry server cache, resend the original tablet and IDs.
-- Normal searches give previews and references. An exact match past the preview returns the source. For a complete note use `q: "tablet#id"`. Active note text and IDs have a SHA-256 checksum on rewrite. New archive rows carry individual checksums. Changing protected text by hand can prevent reads. Legacy rows without checksums remain readable. Checksums detect changes and do not repair missing data.
-- Optional CPU search uses [multilingual MiniLM](https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2). Run `python3 scripts/install-embeddings.py` (or `py -3.14 scripts/install-embeddings.py` on Windows) once. The installer downloads and verifies the model and creates an isolated Python environment in `~/.cache/cera/minilm`. Set `CERA_MODEL_DIR` for a different trusted installation directory. Use `q: "~how do I reset my password?"` to rank by meaning plus keyword relevance. The model encodes the first 128 model tokens of each note. Plain search and ID reads still cover the full text. The local `minilm-v1.sqlite` cache in the Cera home contains content hashes and vectors shared by processes, including older versions until the cache is cleared. Treat it as private. Model errors and timeouts return labeled keyword results. Inference uses no network.
+- Normal searches give previews and references. An exact match past the preview returns the source. For a complete note use `q: "tablet#id"`. Rewritten tablets carry a SHA-256 checksum over metadata, notes and tasks. New archive rows carry individual checksums. Changing protected text by hand can prevent reads. Legacy rows without checksums remain readable. Checksums detect changes and do not repair missing data.
+- Optional CPU search uses [multilingual MiniLM](https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2). Run `python3 scripts/install-embeddings.py` (or `py -3.14 scripts/install-embeddings.py` on Windows) once. The installer downloads and verifies the model and creates an isolated Python environment in `~/.cache/cera/minilm`. Set `CERA_MODEL_DIR` for a different trusted installation directory. Use `q: "~how do I reset my password?"` to rank by meaning plus keyword relevance. The model scores the full note in overlapping 128-token windows and keeps the best match. Plain search and ID reads still cover the full text. The local `minilm-v1.sqlite` cache in the Cera home contains content hashes and vectors shared by processes, including older versions until the cache is cleared. Treat it as private. Model errors and timeouts return labeled keyword results. Inference uses no network.
 
 See [comparison and scale results](CERA-COMPARISON.md) (Turkish). Run `node scripts/scale-memory.mjs` after building for the seven-client check.
 
+## Storage and recovery
+
+- Use `cera backup <new-directory>` to export active tablets, tasks and archives. Each tablet is locked separately. Pause writers for a single point in time. Metrics, caches and agent settings are excluded.
+- Use `cera restore <backup> <new-home>` with a trusted backup. Restore checks the manifest and refuses existing destinations. Only use the new directory as `CERA_HOME` after the command succeeds. A failed operation may leave an incomplete directory. Keep the original files.
+- Non-ASCII names get a readable prefix and stable suffix. Use the returned ID for links. Older IDs remain accessible by their exact stored name. Review earlier collisions manually before separating mixed notes.
+- Activity rotates at 4 MiB with one previous file. Lifetime metrics keep existing agents and group additional names after 256 under `(other)`. Repeated searches reuse unchanged archives up to 16 MiB of source data per process. A global search still scans the text.
+
 ## Quick Start (1-time setup)
+
+The commands below install the published v0.1.0 package. For the changes described above, build this checkout with `npm ci` and `npm run build`, then use `node dist/cli.js` in place of `cera`.
 
 ```bash
 # Download the prebuilt v0.1.0 release tarball and install globally
@@ -76,10 +96,10 @@ Linked clients launch `cera mcp` over stdio. A separate background service is op
 ### 3. Safe Cross-Agent Collaboration
 - Saves append notes. A new summary can replace a previous summary. Resolving a note moves it to the archive.
 - The console note editor, CLI and named MCP writers reuse the last note ID for an identical consecutive retry within 60 seconds. Changes to kind, author or summary, explicit resolutions and intervening writes remain separate.
-- **Ownership** · Pass `tablet`, `id`, `from` and `stage` to `cera_handoff`. Use `received` or `working` to claim an open task, `release` to return it, and `doneId` with `from` to finish. Claims coordinate cooperative clients. Names are self-reported and the console can finish a task. Restart older writers before relying on ownership metadata.
+- **Ownership** · Pass `tablet`, `id`, `from` and `stage` to `cera_handoff`. Use `received` or `working` to claim an open task, `release` to return it, and `doneId` with `from` to finish. Re-link and restart clients to bind their MCP sessions to the configured agent ID. Custom launches can use `cera mcp --agent codex`. Unbound sessions self-report names. Only the local console can override an assignment through the UI. Shared filesystem access still requires trust.
 - Per-tablet file locks serialize concurrent writes. The sandbox test exercises seven separate MCP processes.
 - **Optimistic revision diffs (`rev`)** return other agents’ newer active entries when the caller supplies its last seen revision to `cera_save`.
-- **Handoffs** · Tasks appear on the recipient's map until completed or sealed. Use the same agent name when reading the map. Delivery depends on the recipient reading the relevant page. Completed tasks retain the latest ten per tablet.
+- **Handoffs** · Tasks appear on the recipient's map until completed or sealed. Use the same agent name when reading the map. Delivery depends on the recipient reading the relevant page. Tasks accept up to 4,096 UTF-16 units after whitespace normalization. The task list returns full text. Each tablet retains the latest ten completed tasks.
 - **Sealing** · Sealing hides a tablet from the default map. Explicit search still includes it. Opening a tablet through MCP or the CLI unseals it. Clients sharing a Cera home share access.
 
 ---

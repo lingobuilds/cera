@@ -187,11 +187,15 @@
         <main class="usage-stage" id="view-ledger">
           <section class="libra-wrap" aria-label="Token savings balance">
             <div class="libra-head">
-              <details class="estimate">
-                <summary>Estimated token savings · All time</summary>
-                <p>Memory calls include reads, writes and task operations. Management events are listed separately in Activity. Based on estimated text length and schema costs. The comparison assumes full memory reads, 450 tokens saved per note and 800 per task assignment. Actual model usage may differ.</p>
+              <details class="estimate benchmark">
+                <summary>Benchmark · 94.6% fewer MCP tokens with Lite</summary>
+                <p>10 checks with 2 updates across a 30-project test set. Lite briefs used 569 tokens vs. 10,448 for repeated map + open. Median of 3 runs with o200k_base. Briefs return less detail. This measures test traffic, not your bill.</p>
               </details>
               <span id="mcpMeter" hidden></span>
+              <details class="estimate">
+                <summary>Your estimated savings · All time</summary>
+                <p>Memory calls include reads, writes and task operations. Management events are listed separately in Activity. Based on estimated text length and schema costs. The comparison assumes full memory reads, 450 tokens saved per save call and 800 per task assignment. Actual model usage may differ.</p>
+              </details>
               <span class="lh-scope mono" id="libraScopeLabel">ALL AGENTS</span>
               <div class="lh-row">
                 <strong class="lh-value" id="saveRate">—</strong>

@@ -245,7 +245,7 @@ export function renderLedger(appState, openTablet, { enterKick = false } = {}) {
   const meter = $("mcpMeter");
   meter.hidden = !stats.mcp || (appState.usageAgentFilter && appState.usageAgentFilter !== "all");
   if (stats.mcp) {
-    meter.textContent = `MCP · o200k_base · ${num(stats.mcp.arguments)} argument + ${num(stats.mcp.replies)} reply tokens`;
+    meter.textContent = `Measured MCP · o200k_base · ${num(stats.mcp.arguments)} argument + ${num(stats.mcp.replies)} reply tokens`;
   }
   const breakdowns = getAgentBreakdowns(stats, agents);
   const filter = appState.usageAgentFilter || "all";
