@@ -316,7 +316,9 @@ function removeMarkdownRule(raw: string): string {
 async function backupUserFile(file: string, hasCera: boolean): Promise<void> {
   const original = `${file}.cera.bak`;
   const isOriginal = !hasCera && !(await exists(original));
-  await fs.copyFile(file, isOriginal ? original : `${file}.cera.latest.bak`);
+  const backup = isOriginal ? original : `${file}.cera.latest.bak`;
+  await fs.rm(backup, { force: true }); // Copying would write through a symbolic link.
+  await fs.copyFile(file, backup, fs.constants.COPYFILE_EXCL);
 }
 
 async function readOptional(file: string): Promise<string | undefined> {
@@ -401,7 +403,9 @@ export async function linkAgent(
   } else {
     // Settings such as env can point to an encrypted home. Only the launch command is Cera's.
     const previous = json.mcpServers?.cera;
-    json.mcpServers = { ...json.mcpServers, cera: { ...(isObject(previous) ? previous : {}), ...cmd } };
+    const kept = isObject(previous) ? { ...previous } : {};
+    for (const remote of ["type", "url", "serverUrl", "httpUrl", "headers"]) delete kept[remote];
+    json.mcpServers = { ...json.mcpServers, cera: { ...kept, ...cmd } };
     config = JSON.stringify(json, null, 2) + "\n";
   }
 

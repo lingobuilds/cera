@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { CeraStore } from "../core/store.js";
 import { getAgentTargets, inspectAgents, linkAgent } from "../integrator/agents.js";
-import { startUiServer } from "../ui/server.js";
+import { findRunningUiServer, startUiServer } from "../ui/server.js";
 
 async function temp(t: test.TestContext) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-review-"));
@@ -46,6 +46,7 @@ test("the console works on the IPv6 loopback", async t => {
   if (!ui) return t.skip("no IPv6 here");
   t.after(() => ui.close());
   assert.equal((await fetch(ui.url + "/api/state", { headers: ui.headers })).status, 200);
+  assert.equal((await findRunningUiServer(path.join(dir, ".cera")))?.url, ui.url);
 });
 
 test("a JSON config saved with a byte order mark can be linked", async t => {
@@ -58,3 +59,25 @@ test("a JSON config saved with a byte order mark can be linked", async t => {
   assert.deepEqual(Object.keys(mcpServers), ["a", "cera"]);
 });
 
+
+test("a backup path that is a symbolic link is replaced, not followed", { skip: process.platform === "win32" }, async t => {
+  const dir = await temp(t);
+  const target = getAgentTargets(dir, {}).find(a => a.id === "cursor")!;
+  await linkAgent(target, "/x/cli.js");
+  const other = path.join(dir, "other.txt");
+  await fs.writeFile(other, "mine");
+  await fs.symlink(other, target.configPath + ".cera.latest.bak");
+  await linkAgent(target, "/x/cli.js", { lite: true });
+  assert.equal(await fs.readFile(other, "utf8"), "mine");
+  assert.match(await fs.readFile(target.configPath + ".cera.latest.bak", "utf8"), /"cera"/);
+});
+
+test("linking replaces a remote cera entry instead of mixing both transports", async t => {
+  const dir = await temp(t);
+  const target = getAgentTargets(dir, {}).find(a => a.id === "cursor")!;
+  await fs.mkdir(path.dirname(target.configPath), { recursive: true });
+  await fs.writeFile(target.configPath, JSON.stringify({ mcpServers: { cera: { type: "http", url: "http://localhost:9000", env: { A: "1" } } } }));
+  await linkAgent(target, "/x/cli.js");
+  const { cera } = JSON.parse(await fs.readFile(target.configPath, "utf8")).mcpServers;
+  assert.deepEqual(Object.keys(cera).sort(), ["args", "command", "env"]);
+});

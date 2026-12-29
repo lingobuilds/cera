@@ -74,7 +74,7 @@ export interface UiSessionInfo {
   startedAt: string;
 }
 
-const LOCAL_UI_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/?$/;
+const LOCAL_UI_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/?$/;
 
 function normalizePathForCompare(p: string): string {
   const resolved = path.resolve(p);
