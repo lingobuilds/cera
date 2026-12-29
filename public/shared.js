@@ -8,6 +8,26 @@ export function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+/** Rebuilding a list drops keyboard focus to the page, so return it to the same control. */
+export function keepFocus(render) {
+  const old = document.activeElement;
+  const rootId = old?.parentElement?.closest("[id]")?.id;
+  const key = el => el.id || el.classList[0] + JSON.stringify(el.dataset);
+  const wanted = old && key(old);
+  render();
+  if (!old || old.isConnected || !rootId) return;
+  [...$(rootId).querySelectorAll(old.tagName)].find(el => key(el) === wanted)?.focus({ preventScroll: true });
+}
+
+/** An unreadable config means the link state is unknown, not "unlinked". */
+export function agentState(agent, verified) {
+  if (agent.configError) return "unreadable";
+  if (agent.linked && verified?.ok && verified?.configLinked) return "verified";
+  if (agent.linked) return "linked";
+  if (agent.detected) return "detected";
+  return "absent";
+}
+
 export function plural(n, word, many) {
   if (n === 1) return `${n} ${word}`;
   return `${n} ${many || (word.endsWith("y") ? word.slice(0, -1) + "ies" : `${word}s`)}`;

@@ -5,7 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { writeFileAtomic } from "../core/lock.js";
+import crypto from "node:crypto";
 
 export type AgentId =
   | "claude-code"
@@ -36,6 +36,8 @@ export interface AgentStatus {
   configPath: string;
   rulePath?: string;
   backupExists?: boolean;
+  /** Set when the config exists but cannot be read, so `linked` is unknown. */
+  configError?: string;
 }
 
 export interface McpVerificationResult {
@@ -164,18 +166,48 @@ export function resolveCeraMcpCommand(cliEntryAbsPath: string, lite = false): {
   };
 }
 
-async function isConfigLinked(target: AgentTarget): Promise<boolean> {
-  if (!(await exists(target.configPath))) return false;
+interface AgentConfig {
+  raw?: string;
+  linked: boolean;
+  /** Parsed content, for JSON configs only. */
+  json: Record<string, unknown> & { mcpServers?: Record<string, unknown> };
+}
+
+/** Reads a config without guessing: throws when it exists but cannot be understood. */
+async function readConfig(target: AgentTarget, file = target.configPath): Promise<AgentConfig> {
+  const fail = (reason: string) => new Error(`${reason} in ${target.label} config (${file}). File left unchanged.`);
+  let raw: string | undefined;
   try {
-    const raw = await fs.readFile(target.configPath, "utf8");
-    if (target.configKind === "toml-codex") {
-      return ceraTables(raw).some(t => t.resolvedKey.length === 2);
-    }
-    const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
-    return Boolean(parsed.mcpServers && parsed.mcpServers.cera);
-  } catch {
-    return false;
+    raw = await readOptional(file);
+  } catch (error) {
+    throw fail(`Read error ${(error as NodeJS.ErrnoException).code ?? ""}`.trim());
   }
+  if (raw === undefined || raw.trim() === "") return { raw, linked: false, json: {} };
+  if (target.configKind === "toml-codex") {
+    let tables: AST.TOMLTable[];
+    let entry: unknown;
+    try {
+      tables = ceraTables(raw);
+      const servers = (getStaticTOMLValue(parseTOML(plainToml(raw))) as { mcp_servers?: unknown }).mcp_servers;
+      entry = isObject(servers) ? servers.cera : undefined;
+    } catch (error) {
+      throw fail(`Invalid TOML (${(error as Error).message})`);
+    }
+    // Dotted keys and inline tables are valid, but cannot be edited without touching the user's own entries.
+    if (entry !== undefined && !tables.length) throw fail("Unsupported inline cera entry");
+    return { raw, linked: tables.some(t => t.resolvedKey.length === 2), json: {} };
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  } catch {
+    throw fail("Invalid JSON (comments and trailing commas are not supported)");
+  }
+  if (!isObject(json) || (json.mcpServers !== undefined && !isObject(json.mcpServers))) {
+    throw fail("Unexpected structure");
+  }
+  const config = json as AgentConfig["json"];
+  return { raw, linked: Boolean(config.mcpServers?.cera), json: config };
 }
 
 export async function inspectAgents(
@@ -192,7 +224,13 @@ export async function inspectAgents(
         break;
       }
     }
-    const linked = await isConfigLinked(t);
+    let linked = false;
+    let configError: string | undefined;
+    try {
+      linked = (await readConfig(t)).linked;
+    } catch (error) {
+      configError = (error as Error).message;
+    }
     const backupExists = await exists(`${t.configPath}.cera.bak`);
     statuses.push({
       id: t.id,
@@ -203,13 +241,19 @@ export async function inspectAgents(
       configPath: t.configPath,
       rulePath: t.rulePath,
       backupExists,
+      ...(configError ? { configError } : {}),
     });
   }
   return statuses;
 }
 
+/** The parser rejects a byte order mark. A space keeps every position the same. */
+function plainToml(raw: string): string {
+  return raw.replace(/^\uFEFF/, " ");
+}
+
 function ceraTables(raw: string) {
-  return parseTOML(raw).body[0].body.filter((item): item is AST.TOMLTable =>
+  return parseTOML(plainToml(raw)).body[0].body.filter((item): item is AST.TOMLTable =>
     item.type === "TOMLTable" && item.resolvedKey[0] === "mcp_servers" && item.resolvedKey[1] === "cera");
 }
 
@@ -220,7 +264,7 @@ function editToml(raw: string, cmd?: { command: string; args: string[] }): strin
   const edits: { range: [number, number]; text: string }[] = [];
   if (!cmd) {
     for (const table of tables) edits.push({ range: table.range, text: "" });
-    for (const comment of parseTOML(raw).comments) {
+    for (const comment of parseTOML(plainToml(raw)).comments) {
       if (/^# cera:(start|end)$/.test(raw.slice(...comment.range)) &&
           !tables.some(t => t.range[0] <= comment.range[0] && t.range[1] >= comment.range[1])) {
         edits.push({ range: comment.range, text: "" });
@@ -244,12 +288,15 @@ function editToml(raw: string, cmd?: { command: string; args: string[] }): strin
   for (const { range: [a, b], text } of edits.sort((a, b) => b.range[0] - a.range[0])) {
     raw = raw.slice(0, a) + text + raw.slice(b);
   }
-  parseTOML(raw);
+  parseTOML(plainToml(raw));
   return raw;
 }
 
+// A start marker that lost its end marker must not reach into the next block.
+const RULE_BLOCK = `${RULE_START}(?:(?!${RULE_START})[\\s\\S])*?${RULE_END}`;
+
 function upsertMarkdownRule(raw: string): string {
-  const re = new RegExp(`${RULE_START}[\\s\\S]*?${RULE_END}`, "m");
+  const re = new RegExp(RULE_BLOCK);
   if (re.test(raw)) {
     return raw.replace(re, RULE_BODY);
   }
@@ -258,16 +305,18 @@ function upsertMarkdownRule(raw: string): string {
 }
 
 function removeMarkdownRule(raw: string): string {
-  const re = new RegExp(`\\r?\\n?${RULE_START}[\\s\\S]*?${RULE_END}\\r?\\n?`, "m");
+  const re = new RegExp(`\\r?\\n?${RULE_BLOCK}\\r?\\n?`);
   return raw.replace(re, "\n").trimEnd() + "\n";
 }
 
-async function backupOnce(filePath: string): Promise<void> {
-  if (!(await exists(filePath))) return;
-  const bak = `${filePath}.cera.bak`;
-  if (!(await exists(bak))) {
-    await fs.writeFile(bak, await fs.readFile(filePath), { flag: "wx", mode: 0o600 });
-  }
+/**
+ * Keeps at most two backups: `.cera.bak` is the file before Cera first touched it and is
+ * never overwritten, `.cera.latest.bak` is the file right before the latest change.
+ */
+async function backupUserFile(file: string, hasCera: boolean): Promise<void> {
+  const original = `${file}.cera.bak`;
+  const isOriginal = !hasCera && !(await exists(original));
+  await fs.copyFile(file, isOriginal ? original : `${file}.cera.latest.bak`);
 }
 
 async function readOptional(file: string): Promise<string | undefined> {
@@ -277,6 +326,57 @@ async function readOptional(file: string): Promise<string | undefined> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+/** Follows symbolic links, so dotfile setups keep their link and the real file is replaced. */
+async function resolveUserFile(file: string): Promise<string> {
+  try {
+    return await fs.realpath(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const isLink = await fs.lstat(file).then(s => s.isSymbolicLink(), () => false);
+    if (isLink) throw new Error(`${file} is a broken symbolic link. File left unchanged.`);
+    return file;
+  }
+}
+
+/**
+ * Atomic write for files the user owns. These can hold credentials, so the temporary
+ * file never has wider permissions than the file it replaces.
+ */
+async function writeUserFile(file: string, content: string, previous: string | undefined): Promise<void> {
+  const real = await resolveUserFile(file);
+  await fs.mkdir(path.dirname(real), { recursive: true });
+  const mode = await fs.stat(real).then(s => s.mode & 0o777, () => undefined);
+  const tmp = `${real}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await fs.writeFile(tmp, content, { encoding: "utf8", flag: "wx", mode: mode ?? 0o666 });
+    if (mode !== undefined) await fs.chmod(tmp, mode); // The umask may have narrowed it.
+    for (let attempt = 1; ; attempt++) {
+      // The agent itself may save its settings meanwhile. Its change wins and the user can retry.
+      if (await readOptional(real) !== previous) {
+        throw new Error(`${file} was changed by another program. File left unchanged, try again.`);
+      }
+      try {
+        await fs.rename(tmp, real);
+        return;
+      } catch (error) {
+        // Windows reports these while another process briefly holds the file.
+        const code = (error as NodeJS.ErrnoException).code ?? "";
+        if (attempt === 8 || !["EPERM", "EBUSY", "EACCES"].includes(code)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 15 * attempt));
+      }
+    }
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function changeUserFile(file: string, previous: string | undefined, next: string, hasCera: boolean): Promise<void> {
+  if (previous === next) return;
+  if (previous !== undefined) await backupUserFile(file, hasCera);
+  await writeUserFile(file, next, previous);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -290,40 +390,31 @@ export async function linkAgent(
 ): Promise<{ changed: boolean; configPath: string; rulePath?: string }> {
   const cmd = resolveCeraMcpCommand(cliEntryAbsPath, opts.lite);
   cmd.args.push("--agent", target.id);
+  const { raw, linked, json } = await readConfig(target);
   if (opts.dryRun) {
     return { changed: true, configPath: target.configPath, rulePath: target.rulePath };
   }
 
-  const raw = await readOptional(target.configPath);
   let config: string;
   if (target.configKind === "toml-codex") {
     config = editToml(raw ?? "", cmd);
   } else {
-    let obj: unknown;
-    try {
-      obj = raw === undefined || raw.trim() === "" ? {} : JSON.parse(raw);
-    } catch {
-      throw new Error(`Invalid JSON in ${target.label} config. File left unchanged.`);
-    }
-    if (!isObject(obj) || (obj.mcpServers !== undefined && !isObject(obj.mcpServers))) {
-      throw new Error(`Unexpected ${target.label} config. File left unchanged.`);
-    }
-    obj.mcpServers = { ...(obj.mcpServers ?? {}), cera: cmd };
-    config = JSON.stringify(obj, null, 2) + "\n";
+    // Settings such as env can point to an encrypted home. Only the launch command is Cera's.
+    const previous = json.mcpServers?.cera;
+    json.mcpServers = { ...json.mcpServers, cera: { ...(isObject(previous) ? previous : {}), ...cmd } };
+    config = JSON.stringify(json, null, 2) + "\n";
   }
 
   const rulePath = opts.skipRules ? undefined : target.rulePath;
   const rule = rulePath ? await readOptional(rulePath) : undefined;
-  await backupOnce(target.configPath);
-  if (target.configKind === "toml-codex" && raw !== undefined && raw !== config) {
-    await writeFileAtomic(target.configPath + ".cera.latest.bak", raw);
-  }
-  if (rulePath) await backupOnce(rulePath);
-  await writeFileAtomic(target.configPath, config);
+  // Fail before the first write when either file cannot be written.
+  await resolveUserFile(target.configPath);
+  if (rulePath) await resolveUserFile(rulePath);
+  await changeUserFile(target.configPath, raw, config, linked);
   if (rulePath) {
     const next = target.ruleKind === "cursor-mdc" && rule === undefined
       ? CURSOR_MDC_BODY : upsertMarkdownRule(rule ?? "");
-    await writeFileAtomic(rulePath, next);
+    await changeUserFile(rulePath, rule, next, Boolean(rule?.includes(RULE_START)));
   }
 
   return { changed: true, configPath: target.configPath, rulePath: target.rulePath };
@@ -335,35 +426,31 @@ export async function unlinkAgent(
 ): Promise<{ removed: boolean; configPath: string }> {
   let removed = false;
   const configPaths = [target.configPath, ...(target.legacyConfigPaths ?? [])];
+  const errors: string[] = [];
   for (const cfgPath of configPaths) {
-    if (!(await exists(cfgPath))) continue;
     try {
-      const raw = await fs.readFile(cfgPath, "utf8");
+      const { raw, linked, json } = await readConfig(target, cfgPath);
+      if (!linked && !(raw !== undefined && target.configKind === "toml-codex" && ceraTables(raw).length)) continue;
       if (target.configKind === "toml-codex") {
-        if (ceraTables(raw).length) {
-          const next = editToml(raw);
-          await writeFileAtomic(cfgPath + ".cera.latest.bak", raw);
-          await writeFileAtomic(cfgPath, next);
-          removed = true;
-        }
-      } else if (raw.trim() !== "") {
-        const obj = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
-        if (obj.mcpServers && obj.mcpServers.cera) {
-          delete obj.mcpServers.cera;
-          await writeFileAtomic(cfgPath, JSON.stringify(obj, null, 2) + "\n");
-          removed = true;
-        }
+        await changeUserFile(cfgPath, raw, editToml(raw!), true);
+      } else {
+        delete json.mcpServers!.cera;
+        await changeUserFile(cfgPath, raw, JSON.stringify(json, null, 2) + "\n", true);
       }
-    } catch {
-      // Skip malformed config safely.
+      removed = true;
+    } catch (error) {
+      errors.push((error as Error).message);
     }
   }
+  // The agent may still be linked, so its rule stays too.
+  if (errors.length) throw new Error(errors.join(" "));
 
   let ruleStillNeeded = false;
   if (target.rulePath && opts.sharedTargets) {
     for (const other of opts.sharedTargets) {
       if (other.id !== target.id && other.rulePath === target.rulePath) {
-        if (await isConfigLinked(other)) {
+        // An unreadable config may still be linked.
+        if (await readConfig(other).then(c => c.linked, () => true)) {
           ruleStillNeeded = true;
           break;
         }
@@ -376,7 +463,7 @@ export async function unlinkAgent(
     if (target.ruleKind === "cursor-mdc" && raw === CURSOR_MDC_BODY) {
       await fs.unlink(target.rulePath);
     } else if (raw.includes(RULE_START)) {
-      await writeFileAtomic(target.rulePath, removeMarkdownRule(raw));
+      await changeUserFile(target.rulePath, raw, removeMarkdownRule(raw), true);
     }
   }
 
@@ -386,27 +473,16 @@ export async function unlinkAgent(
 async function extractConfiguredMcpCommand(
   target: AgentTarget
 ): Promise<{ command: string; args: string[] } | null> {
-  if (!(await exists(target.configPath))) return null;
-  try {
-    const raw = await fs.readFile(target.configPath, "utf8");
-    const parsed = (target.configKind === "toml-codex"
-      ? getStaticTOMLValue(parseTOML(raw)) : JSON.parse(raw)) as {
-      mcp_servers?: Record<string, { command?: unknown; args?: unknown }>;
-      mcpServers?: Record<string, { command?: unknown; args?: unknown }>;
-    };
-    const entry = target.configKind === "toml-codex" ? parsed?.mcp_servers?.cera : parsed?.mcpServers?.cera;
-    if (!entry || typeof entry.command !== "string" || !entry.command.trim()) return null;
-    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
-    return { command: entry.command, args };
-  } catch {
-    return null;
-  }
+  const { raw, linked, json } = await readConfig(target);
+  if (!linked) return null;
+  const servers = target.configKind === "toml-codex"
+    ? (getStaticTOMLValue(parseTOML(plainToml(raw!))) as { mcp_servers: Record<string, unknown> }).mcp_servers
+    : json.mcpServers!;
+  const entry = servers.cera as { command?: unknown; args?: unknown };
+  if (typeof entry.command !== "string" || !entry.command.trim()) return null;
+  return { command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [] };
 }
 
-/**
- * Spawns a real stdio MCP handshake (`initialize` + `tools/list`) against either
- * a linked agent's on-disk MCP configuration or the local Cera CLI entrypoint.
- */
 export async function verifyMcpConnection(opts: {
   agentId?: AgentId;
   cliEntryAbsPath: string;
@@ -431,20 +507,29 @@ export async function verifyMcpConnection(opts: {
     };
   }
 
-  const linkedOnDisk = target ? await isConfigLinked(target) : false;
-  const configured = target ? await extractConfiguredMcpCommand(target) : null;
-  if (target && linkedOnDisk && !configured) {
+  let linkedOnDisk = false;
+  let configured: { command: string; args: string[] } | null = null;
+  let configError: string | undefined;
+  if (target) {
+    try {
+      linkedOnDisk = (await readConfig(target)).linked;
+      configured = await extractConfiguredMcpCommand(target);
+    } catch (error) {
+      configError = (error as Error).message;
+    }
+  }
+  if (target && (configError || (linkedOnDisk && !configured))) {
     return {
       ok: false,
       agentId: opts.agentId,
       source: "linked-config",
-      configLinked: true,
+      configLinked: linkedOnDisk,
       command: "",
       args: [],
       latencyMs: 0,
       tools: [],
       schemaTokens: 0,
-      error: `${target.label} config contains a cera entry with an invalid or missing command`,
+      error: configError ?? `${target.label} config contains a cera entry with an invalid or missing command`,
     };
   }
 

@@ -1,4 +1,4 @@
-import { $, esc } from "./shared.js";
+import { $, esc, agentState } from "./shared.js";
 
 const glyph = shape => `<svg viewBox="0 0 32 32" aria-hidden="true" fill="none">${shape}</svg>`;
 const sun = Array.from({ length: 12 }, (_, i) =>
@@ -49,14 +49,6 @@ export function createOrbit({ manage, selectAgent }) {
   const hub = $("spin");
   const isMesh = () => document.body.dataset.view === "mesh";
 
-  function statusOf(agent, verifiedMap) {
-    const v = verifiedMap?.[agent.id];
-    if (agent.linked && v?.ok && v?.configLinked) return "verified";
-    if (agent.linked) return "linked";
-    if (agent.detected) return "detected";
-    return "absent";
-  }
-
   function pulseHub() {
     hub.classList.remove("pulsing");
     void hub.offsetWidth;
@@ -91,7 +83,7 @@ export function createOrbit({ manage, selectAgent }) {
     const spokes = [];
     nodeLayer.innerHTML = items.map((agent, i) => {
       const deg = (360 * i) / items.length;
-      const kind = statusOf(agent, verifiedMap);
+      const kind = agentState(agent, verifiedMap[agent.id]);
       spokes.push(`<g class="${kind}" transform="rotate(${deg})">
         <path d="M0 -68Q-19 -130 0 -180"/><circle r="2.3" cx="-9" cy="-126"/></g>`);
       return `<button type="button" class="orb ${kind}" style="--phase:${deg}deg"

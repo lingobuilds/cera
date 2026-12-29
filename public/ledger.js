@@ -1,4 +1,4 @@
-import { $, esc, relTime } from "./shared.js";
+import { $, esc, relTime, keepFocus } from "./shared.js";
 import { AGENT_GLYPHS } from "./orbit.js";
 
 const LABELS = {
@@ -349,7 +349,7 @@ export function renderLedger(appState, openTablet, { enterKick = false } = {}) {
           if (appState.usageAgentFilter === btn.dataset.usageAgent) return;
           appState.usageAgentFilter = btn.dataset.usageAgent;
           phys.vel += 16;
-          renderLedger(appState, openTablet);
+          keepFocus(() => renderLedger(appState, openTablet));
         });
       });
     } else {

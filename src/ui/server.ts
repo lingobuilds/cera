@@ -195,6 +195,7 @@ export async function startUiServer(opts: {
   agentEnv?: NodeJS.ProcessEnv;
 }): Promise<UiServerHandle> {
   const host = opts.host || "127.0.0.1";
+  const urlHost = host.includes(":") ? `[${host}]` : host;
   const desiredPort = opts.port ?? 4173;
   const publicDir = path.resolve(__dirname, "../../public");
   const indexHtmlPath = path.join(publicDir, "index.html");
@@ -203,15 +204,16 @@ export async function startUiServer(opts: {
   let verifying = false;
   const server = http.createServer(async (req, res) => {
     try {
-      const authority = `${host}:${req.socket.localPort}`;
-      if (req.headers.host !== authority || (req.headers.origin !== undefined &&
-          req.headers.origin !== `http://${authority}`)) {
+      // Both names lead to this computer. Any other Host means DNS rebinding.
+      const authority = [urlHost, "localhost"].map(name => `${name}:${req.socket.localPort}`)
+        .find(name => name === req.headers.host?.toLowerCase());
+      if (!authority || (req.headers.origin !== undefined && req.headers.origin.toLowerCase() !== `http://${authority}`)) {
         return sendJson(res, 403, { error: "Invalid console origin" });
       }
       res.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
       res.setHeader("X-Content-Type-Options", "nosniff");
-      const urlObj = new URL(req.url || "/", `http://${host}`);
+      const urlObj = new URL(req.url || "/", `http://${urlHost}`);
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
 
@@ -385,13 +387,17 @@ export async function startUiServer(opts: {
       if (method === "POST" && pathname === "/api/agents/link-all") {
         const statuses = await inspectAgents(opts.agentHome, opts.agentEnv);
         const targets = getAgentTargets(opts.agentHome, opts.agentEnv);
+        const errors: { id: string; label: string; error: string }[] = [];
         for (const s of statuses) {
-          if (s.detected && !s.linked) {
-            const t = targets.find((x) => x.id === s.id);
-            if (t) await linkAgent(t, opts.cliEntryAbsPath);
+          const t = targets.find((x) => x.id === s.id);
+          if (!t || !s.detected || s.linked) continue;
+          try {
+            await linkAgent(t, opts.cliEntryAbsPath);
+          } catch (error) {
+            errors.push({ id: t.id, label: t.label, error: error instanceof Error ? error.message : String(error) });
           }
         }
-        sendJson(res, 200, { agents: await inspectAgents(opts.agentHome, opts.agentEnv) });
+        sendJson(res, 200, { agents: await inspectAgents(opts.agentHome, opts.agentEnv), errors });
         return;
       }
 
@@ -439,7 +445,7 @@ export async function startUiServer(opts: {
     actualPort = await listen(0);
   }
 
-  const url = `http://${host}:${actualPort}`;
+  const url = `http://${urlHost}:${actualPort}`;
   await writeUiSession(opts.store.rootDir, {
     url,
     port: actualPort,
