@@ -12,6 +12,7 @@
     "!dist/tests/**",
     "public",
     "scripts/embed.py",
+    "scripts/minilm.lock",
     "scripts/install-embeddings.py",
     "README.md",
     "LICENSE"

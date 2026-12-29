@@ -28,6 +28,6 @@ for name, digest in [
 env = root / "env"
 venv.create(env, with_pip=True)
 python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-subprocess.run([python, "-m", "pip", "install", "--only-binary=:all:", "onnxruntime==1.32.0",
-                "tokenizers==0.23.3", "numpy==2.6.0"], check=True)
+subprocess.run([python, "-m", "pip", "install", "--only-binary=:all:", "--require-hashes",
+                "-r", str(Path(__file__).with_name("minilm.lock"))], check=True)
 print("Installed MiniLM in", root)
