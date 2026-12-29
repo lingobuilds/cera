@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -122,6 +123,24 @@ async function launchConsole(opts: {
       ? "Next time, run 'cera ui' anytime. Press Ctrl+C to stop."
       : "Press Ctrl+C to stop."
   );
+}
+
+// New files are owner-only, but a home from 0.1.0, a hand-made directory or a copied key can
+// still be open to other accounts. Report it and leave the change to the owner.
+async function sharedAccessWarnings(home: string, keyFile?: string): Promise<string[]> {
+  if (process.platform === "win32") return [];
+  const warnings: string[] = [];
+  for (const [file, label, fix] of [
+    [home, "memory home", "chmod -R go-rwx"],
+    [keyFile, "key file", "chmod 600"],
+  ] as const) {
+    if (!file) continue;
+    const mode = await fs.stat(file).then(stat => stat.mode & 0o777, () => undefined);
+    if (mode !== undefined && mode & 0o077) {
+      warnings.push(`warning: other accounts can access the ${label} (mode ${mode.toString(8)}). Run: ${fix} ${JSON.stringify(file)}`);
+    }
+  }
+  return warnings;
 }
 
 async function main(): Promise<void> {
@@ -347,6 +366,7 @@ async function main(): Promise<void> {
       findRunningUiServer(store.rootDir),
     ]);
     console.log(`cera home: ${store.rootDir}`);
+    for (const warning of await sharedAccessWarnings(store.rootDir, process.env.CERA_KEY_FILE)) console.log(warning);
     console.log("Benchmark (o200k_base, 10 checks, 2 updates): Lite briefs 569 vs map + open 10,448 tokens (94.6% fewer, median of 3 runs).");
     if (stats.mcp) console.log(`Measured MCP o200k_base · ${stats.mcp.calls} calls · ${stats.mcp.arguments} argument tokens · ${stats.mcp.replies} reply tokens`);
     const usage = stats.warning ?? `calls: ${stats.totalCalls} | estimated savings: ${stats.savingsPct}% (${stats.tokensSaved} tok)`;
