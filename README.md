@@ -135,6 +135,10 @@ Plus standard stdio MCP & CLI (`cera map`, `cera open`, `cera save`, `cera hando
 
 ---
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, tests and what to include in a pull request. To report a vulnerability, follow the [private reporting instructions](SECURITY.md#reporting-a-vulnerability).
+
 ## License
 
 MIT
