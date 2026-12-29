@@ -325,7 +325,7 @@ export async function startUiServer(opts: {
           const updated = await opts.store.completeHandoff({
             tablet: String(body.tablet || ""),
             handoffId: body.doneId,
-            agent: String(body.agent || "console"),
+            agent: "console", consoleOverride: true,
           });
           if (!updated) return sendJson(res, 404, { error: "Handoff not found" });
           sendJson(res, 200, { tablet: updated });

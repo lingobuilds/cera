@@ -51,7 +51,7 @@ Quick start:
   3. cera doctor                     Check linked agents & token savings
 
 Commands:
-  cera mcp [--lite]                  Start stdio MCP server, optionally with one initial tool
+  cera mcp [--lite] [--agent name]                  Start stdio MCP server, optionally with one initial tool
   cera init [--agents a,b | --all]   Link agents (default: detected only). Flags: --lite, --dry-run, --no-rules, --no-open
   cera unlink [--agents a,b]         Remove cera from selected agents (default: all linked)
   cera backup <new-directory>        Export tablets, tasks and archives
@@ -62,7 +62,7 @@ Commands:
   cera open <tablet> [--archive]                Open and warm a single tablet
   cera save <tablet> <text> [--kind decision|fact|next|gotcha] [--resolve id1,id2] [--agent name]
   cera handoff <tablet> [<to> <task>] [--from name]  List or send tasks
-  cera done <tablet> <handoffId>     Mark a handoff completed
+  cera done <tablet> <handoffId> --agent name    Mark a handoff completed
 `);
 }
 
@@ -134,7 +134,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "mcp") {
-    await runMcpStdio(store, flags.lite === true);
+    await runMcpStdio(store, flags.lite === true, typeof flags.agent === "string" ? flags.agent : undefined);
     return;
   }
 
@@ -247,7 +247,7 @@ async function main(): Promise<void> {
     const tablet = pos[1];
     const id = pos[2];
     if (!tablet || !id) throw new Error("Usage: cera done <tablet> <handoffId>");
-    const res = await store.completeHandoff({ tablet, handoffId: id, agent: "cli" });
+    const res = await store.completeHandoff({ tablet, handoffId: id, agent: typeof flags.agent === "string" ? flags.agent : "cli" });
     if (!res) {
       console.error(`Handoff #${id} not found.`);
       process.exitCode = 1;

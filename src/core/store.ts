@@ -860,6 +860,7 @@ export class CeraStore {
     tablet: string;
     handoffId: string;
     agent?: string;
+    consoleOverride?: boolean;
   }): Promise<TabletView | null> {
     const slug = slugify(params.tablet);
     const agent = agentName(params.agent || "agent");
@@ -869,8 +870,9 @@ export class CeraStore {
       const target = tablet.handoffs.find((h) => h.id === params.handoffId);
       if (!target) return null;
       if (target.status === "done") return { tablet: await this.toView(tablet), changed: false };
-      if (target.progress && target.progress.owner !== agent && agent !== "console") {
-        throw new Error(`Task assigned to ${target.progress.owner}.`);
+      const owner = target.progress?.owner ?? target.to;
+      if (owner !== "any" && owner !== agent && !params.consoleOverride) {
+        throw new Error(`Task assigned to ${owner}.`);
       }
       const now = new Date().toISOString();
       target.status = "done";

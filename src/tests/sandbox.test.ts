@@ -118,6 +118,10 @@ test("seven independent MCP processes share a sandbox, rotate tasks and recover 
   }));
   const shared = await store.addHandoff({ tablet, from: "console", to: "any", task: "One owner only" });
   const id = shared.handoff.id;
+  for (const from of ["console", targets[1].id]) {
+    const response = await clients[0].callTool({ name: "cera_handoff", arguments: { tablet, from, doneId: id } });
+    assert.ok(response.isError);
+  }
   const progress = (i: number, stage: string) => call(i, "cera_handoff", { tablet, id, from: targets[i].id, stage });
   const attempts = await Promise.allSettled(targets.map((_, i) => progress(i, "received")));
   assert.equal(attempts.filter(r => r.status === "fulfilled").length, 1);

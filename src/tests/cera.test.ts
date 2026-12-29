@@ -314,7 +314,7 @@ test("hyphenated agent handoffs survive an unrelated write and completion", asyn
   });
   await store.saveEntry({ tablet: "work", text: "Updated" });
   assert.match((await store.getMap({ agent: "gemini-cli" })).wire, /claude-code->gemini-cli/);
-  await store.completeHandoff({ tablet: "work", handoffId: handoff.id });
+  await store.completeHandoff({ tablet: "work", agent: "gemini-cli", handoffId: handoff.id });
   assert.equal((await store.getTablet("work"))?.handoffs[0].status, "done");
 });
 
@@ -401,12 +401,12 @@ test("completion is idempotent and keeps only the ten latest completed tasks", a
     const { handoff } = await store.addHandoff({ tablet, from: "alpha", to: "beta", task: "request-" + i });
     tasks.push(handoff);
   }
-  for (const h of tasks.slice(1, 11)) await store.completeHandoff({ tablet, handoffId: h.id });
+  for (const h of tasks.slice(1, 11)) await store.completeHandoff({ tablet, agent: "beta", handoffId: h.id });
   const finish = () => store.completeHandoff({ tablet, handoffId: tasks[0].id, agent: "beta" });
   const [a, b] = await Promise.all([finish(), finish()]);
   assert.equal(a?.rev, 23);
   assert.equal(b?.rev, 23);
-  assert.equal((await store.getStats()).byAgent.beta.handoffs, 1);
+  assert.equal((await store.getStats()).byAgent.beta.handoffs, 11);
   assert.equal(a?.handoffs.filter(h => h.status === "done").length, 10);
   const { wire } = await store.getMap({ agent: "beta" });
   assert.match(wire, /request-11/);
@@ -902,7 +902,7 @@ test("project references find precise sources across archives and distinguish co
   const { handoff } = await store.addHandoff({ tablet: "web", task: "Verify", from: "codex", to: "cursor" });
   const query = "web#" + handoff.id;
   assert.match((await store.searchMemory(query)).wire, /\[open\]/);
-  await store.completeHandoff({ tablet: "web", handoffId: handoff.id });
+  await store.completeHandoff({ tablet: "web", agent: "cursor", handoffId: handoff.id });
   assert.match((await store.searchMemory(query)).wire, /\[done\]/);
   const first = await store.searchMemory("checkout", { limit: 1 });
   assert.match(first.wire, /MORE: page=2/);

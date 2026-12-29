@@ -7,11 +7,19 @@ import { entryPreview, renderTabletWire } from "../core/format.js";
 /**
  * Ultra-lightweight MCP server (4 compact tools).
  */
-export function createCeraMcpServer(store = new CeraStore(), lite = false): McpServer {
+export function createCeraMcpServer(store = new CeraStore(), lite = false, identity?: string): McpServer {
   const server = new McpServer({
     name: "cera",
     version: "0.1.0",
   });
+
+  function caller(value?: string) {
+    const name = value?.trim().toLowerCase();
+    const bound = identity?.trim().toLowerCase();
+    if (name === "console" || bound === "console") throw new Error("Reserved console identity.");
+    if (bound && name && bound !== name) throw new Error("This MCP session belongs to " + bound);
+    return bound || name;
+  }
 
   async function reply(args: object, text: string) {
     // A metrics failure must never make an already committed write look retryable.
@@ -32,7 +40,8 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false): McpS
       page: z.number().int().positive().optional(),
     },
     async args => {
-      const { agent, q, cold, page, tablet, since } = args;
+      const agent = caller(args.agent);
+      const { q, cold, page, tablet, since } = args;
       if (Array.isArray(q) || (q && /^@[\w-]{12}$/.test(q) && agent)) {
         if (page || cold || args.full) throw new Error("Use tablet and note IDs only, optionally agent/since.");
         return reply(args, await store.readNotes(tablet, q, agent, since));
@@ -64,7 +73,8 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false): McpS
       archive: z.boolean().optional(),
     },
     async args => {
-      const { tablet, agent, archive } = args;
+      const agent = caller(args.agent);
+      const { tablet, archive } = args;
       const res = await store.openTablet(tablet, { agent, includeArchive: archive });
       return reply(args, res?.wire ?? `Tablet '${tablet}' not found. Use cera_save to create it.`);
     }
@@ -83,7 +93,8 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false): McpS
       resolveId: z.string().optional().describe("Archive IDs"),
     },
     async args => {
-      const { tablet, text, kind, agent, summary, rev, resolveId } = args;
+      const agent = caller(args.agent);
+      const { tablet, text, kind, summary, rev, resolveId } = args;
       const resolveIds = resolveId
         ? resolveId.split(",").map((s) => s.trim()).filter(Boolean)
         : undefined;
@@ -128,7 +139,8 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false): McpS
       stage: z.enum(["received", "working", "release"]).optional(),
     },
     async args => {
-      const { tablet, from, to, task, doneId, stage, id } = args;
+      const from = caller(args.from);
+      const { tablet, to, task, doneId, stage, id } = args;
       if (stage !== undefined || id !== undefined) {
         if (!stage || !id || !from || task || doneId || to) throw new Error("Use tablet, id, stage and from together.");
         const view = await store.setHandoffProgress({ tablet, handoffId: id, agent: from, stage });
@@ -160,8 +172,8 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false): McpS
   return server;
 }
 
-export async function runMcpStdio(store = new CeraStore(), lite = false): Promise<void> {
-  const server = createCeraMcpServer(store, lite);
+export async function runMcpStdio(store = new CeraStore(), lite = false, identity?: string): Promise<void> {
+  const server = createCeraMcpServer(store, lite, identity);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

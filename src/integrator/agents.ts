@@ -289,6 +289,7 @@ export async function linkAgent(
   opts: { dryRun?: boolean; skipRules?: boolean; lite?: boolean } = {}
 ): Promise<{ changed: boolean; configPath: string; rulePath?: string }> {
   const cmd = resolveCeraMcpCommand(cliEntryAbsPath, opts.lite);
+  cmd.args.push("--agent", target.id);
   if (opts.dryRun) {
     return { changed: true, configPath: target.configPath, rulePath: target.rulePath };
   }
