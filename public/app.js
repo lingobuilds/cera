@@ -343,6 +343,11 @@ function renderMemory() {
   $("taskTotal").textContent = $("mobileHandoffsCount").textContent = String(openCount - sealedCount);
   $("mobileHandoffsCount").title = `${sealedCount} sealed tasks excluded`;
 
+  const damaged = appState.data?.unreadable || [];
+  $("damagedNotice").classList.toggle("hidden", !damaged.length);
+  $("damagedNotice").textContent = damaged.length
+    ? `Unreadable, files left unchanged: ${damaged.map(d => `${d.id} (${d.error})`).join(" · ")}` : "";
+
   renderTabula(appState, { openTablet, openNewModal });
   renderDroplets();
 }

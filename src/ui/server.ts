@@ -266,8 +266,8 @@ export async function startUiServer(opts: {
       if (method === "GET" && pathname === "/api/state") {
         const activityLimit = Number(urlObj.searchParams.get("activity") || 25);
         if (!Number.isSafeInteger(activityLimit) || activityLimit < 1) throw new Error("Invalid activity limit.");
-        const [tablets, stats, activity, agents] = await Promise.all([
-          opts.store.listTablets(),
+        const [{ tablets, unreadable }, stats, activity, agents] = await Promise.all([
+          opts.store.inspectTablets(),
           opts.store.getStats(),
           opts.store.getActivity(activityLimit + 1),
           inspectAgents(opts.agentHome, opts.agentEnv),
@@ -276,6 +276,7 @@ export async function startUiServer(opts: {
           home: opts.store.rootDir,
           activeCharLimit: MAX_TABLET_ACTIVE_CHARS,
           tablets,
+          unreadable,
           stats,
           activity: activity.slice(0, activityLimit),
           moreActivity: activity.length > activityLimit,

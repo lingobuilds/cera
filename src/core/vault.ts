@@ -1,11 +1,31 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./lock.js";
 
 const marker = "cera-vault.json";
 const prefix = "cera:v1:";
+
+function holdsCiphertext(home: string): boolean {
+  const start = Buffer.from('"' + prefix);
+  const names = (dir: string) => {
+    try { return readdirSync(path.join(home, dir)).filter(name => /\.(?:md|jsonl)$/.test(name)).map(name => path.join(dir, name)); }
+    catch { return []; }
+  };
+  return ["stats.json", "activity.jsonl", ...names("tablets"), ...names("archive")].some(name => {
+    let fd: number | undefined;
+    try {
+      fd = openSync(path.join(home, name), "r");
+      const head = Buffer.alloc(start.length);
+      return readSync(fd, head, 0, head.length, 0) === head.length && head.equals(start);
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  });
+}
 
 export class Vault {
   private constructor(private readonly key?: Buffer) {}
@@ -17,6 +37,8 @@ export class Vault {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       if (keyFile) throw new Error("CERA_KEY_FILE requires an encrypted CERA_HOME.");
+      // Without the marker an encrypted home looks like a plain one, and new notes would be stored readable.
+      if (holdsCiphertext(home)) throw new Error(`Encrypted home without ${marker}. Restore that file from a backup. Nothing was changed.`);
       return new Vault();
     }
     if (!keyFile) throw new Error("Encrypted home requires CERA_KEY_FILE.");

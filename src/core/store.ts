@@ -16,16 +16,20 @@ import {
   TabletEntry,
   TabletView,
 } from "./types.js";
-import { persistOverflow, recoverOverflow, appendRows, ArchiveCounts, readAllArchive, readTail } from "./history.js";
+import { persistOverflow, recoverOverflow, appendRows, ArchiveCounts, readAllArchive, readTail, redactActivity } from "./history.js";
 import { computeHeat } from "./heat.js";
 import { relatedTerms } from "./concepts.js";
+import { createScorer, MAX_QUERY_CHARS, subjectTerms } from "./match.js";
 import { similarities } from "./embedding.js";
 import { recentProfile, resumeWire, ResumeState } from "./resume.js";
 import {
+  assertStorable,
   clampText,
   entryPreview,
   estimateTokens,
   isEntryKind,
+  formerSlugs,
+  sameAgent,
   MAX_SUMMARY_CHARS,
   MAX_TABLET_ACTIVE_CHARS,
   measureEntriesChars,
@@ -67,6 +71,20 @@ function coolOverflow(tablet: Tablet): TabletEntry[] {
   return overflow;
 }
 
+const DELETED_DETAIL = "(tablet deleted)";
+
+/** A tablet that listings had to skip. Its files are left unchanged. */
+export interface UnreadableTablet {
+  id: string;
+  error: string;
+}
+
+function unreadableNotice(items: UnreadableTablet[]): string {
+  if (!items.length) return "";
+  const more = items.length > 5 ? ` +${items.length - 5} more` : "";
+  return `\nUNREADABLE (skipped, files unchanged): ${items.slice(0, 5).map(t => t.id).join(", ")}${more}`;
+}
+
 function agentName(value: string): string {
   const name = value.trim().toLowerCase();
   if (!name || name.length > 64 || /[|()\r\n]|->/.test(name)) throw new Error("Invalid agent name.");
@@ -104,6 +122,36 @@ export class CeraStore {
       fs.mkdir(this.archiveDir, { recursive: true, mode: 0o700 }),
       fs.mkdir(this.locksDir, { recursive: true, mode: 0o700 }),
     ]);
+  }
+
+  /**
+   * Maps a name to a tablet ID. Tablets keep the ID an earlier version gave them, but 0.1.0 dropped
+   * non-ASCII letters, so unrelated names shared one ID. Such a tablet is only reused when its title
+   * proves the name. Otherwise `hint.older` names it.
+   */
+  private async resolveSlug(name: string, creates = false, hint: { older?: string } = {}): Promise<string> {
+    const slug = slugify(name);
+    if (name.trim() === slug) return slug;
+    // Damaged files count as existing. Direct access reports them.
+    const find = (id: string) => this.readTablet(id).catch(() => undefined);
+    const fits = (title: string) => {
+      try { return slugify(title) === slug; } catch { return false; }
+    };
+    const { hashed, lossy } = formerSlugs(name);
+    if (hashed && hashed !== slug && await find(hashed) !== null) return hashed;
+
+    const current = await find(slug);
+    if (current && !fits(current.title) && formerSlugs(current.title).lossy === slug) {
+      throw new Error(`Tablet ${slug} belongs to "${current.title}". Use that exact ID or choose another name.`);
+    }
+    if (current !== null || !lossy || lossy === slug) return slug;
+    const old = await find(lossy);
+    if (old === null) return slug;
+    if (old && fits(old.title)) return lossy;
+    if (old && old.title !== lossy) return slug; // Titled for something else.
+    if (!creates) throw new Error(`No tablet ${slug}. An older version may have stored "${name}" as ${lossy}: use that exact ID to read it.`);
+    hint.older = lossy;
+    return slug;
   }
 
   private tabletPath(id: string): string {
@@ -190,7 +238,7 @@ export class CeraStore {
   }
 
   async readArchive(id: string, limit = 20): Promise<TabletEntry[]> {
-    const slug = slugify(id);
+    const slug = await this.resolveSlug(id);
     return this.withTabletLock(slug, () => readTail<TabletEntry>(this.archivePath(slug), limit, this.vault));
   }
 
@@ -214,7 +262,9 @@ export class CeraStore {
     try {
       const raw = await this.vault.read(this.tabletPath(id));
       if (!/^\uFEFF?---/.test(raw)) {
-        if (listing) return null;
+        // Listings skip the user's own Markdown, but an empty or cut-off tablet must not vanish silently.
+        const foreign = raw.trim() && !raw.includes("\0") && !/^## (Entries|Handoffs)\s*$/m.test(raw);
+        if (listing && foreign) return null;
         throw new Error(`Missing tablet metadata in ${id}. File left unchanged.`);
       }
       const tablet = parseTabletMarkdown(raw, id);
@@ -286,10 +336,20 @@ export class CeraStore {
   }
 
   async listTablets(): Promise<TabletView[]> {
+    return (await this.inspectTablets()).tablets;
+  }
+
+  /** Lists every healthy tablet and names the ones that could not be read. */
+  async inspectTablets(): Promise<{ tablets: TabletView[]; unreadable: UnreadableTablet[] }> {
     const views: TabletView[] = [];
+    const unreadable: UnreadableTablet[] = [];
     for await (const id of this.tabletIds()) {
-      const item = await this.snapshot(id, 0, true);
-      if (item) views.push(item.tablet);
+      try {
+        const item = await this.snapshot(id, 0, true);
+        if (item) views.push(item.tablet);
+      } catch (error) {
+        unreadable.push({ id, error: (error as Error).message });
+      }
     }
     views.sort((a, b) => {
       if (a.slot !== null && b.slot === null) return -1;
@@ -297,15 +357,15 @@ export class CeraStore {
       if (a.slot !== null && b.slot !== null && a.slot !== b.slot) return a.slot - b.slot;
       return b.heat - a.heat;
     });
-    return views;
+    return { tablets: views, unreadable };
   }
 
   async getTablet(id: string): Promise<TabletView | null> {
-    return (await this.snapshot(slugify(id), 0))?.tablet ?? null;
+    return (await this.snapshot(await this.resolveSlug(id), 0))?.tablet ?? null;
   }
 
   async getTabletWithArchive(id: string, limit: number) {
-    return this.snapshot(slugify(id), limit);
+    return this.snapshot(await this.resolveSlug(id), limit);
   }
 
   // Caller holds the tablet lock. Only allocation needs the shared deck lock.
@@ -328,7 +388,8 @@ export class CeraStore {
       const used = new Set<number>();
       for await (const id of this.tabletIds()) {
         if (id === tablet.id) continue;
-        const other = await this.readTablet(id, true);
+        // A damaged tablet cannot claim a slot, and must not block every new tablet.
+        const other = await this.readTablet(id, true).catch(() => null);
         if (other && !other.sealed && other.slot !== null) used.add(other.slot);
       }
       if (requested === "auto") {
@@ -362,9 +423,10 @@ export class CeraStore {
   ): Promise<SearchResult> {
     const caller = opts.agent ? agentName(opts.agent) : undefined;
     const semantic = /^~\s*\S/.test(query.trim());
-    const rawQuery = clampText(semantic ? query.trim().slice(1) : query, 120);
-    const scope = opts.tablet === undefined ? undefined : slugify(opts.tablet);
-    const normQuery = normalizeForSearch(rawQuery);
+    const fullQuery = clampText(semantic ? query.trim().slice(1) : query, MAX_QUERY_CHARS);
+    const rawQuery = clampText(fullQuery, 120); // Only shortens what is echoed back.
+    const scope = opts.tablet === undefined ? undefined : await this.resolveSlug(opts.tablet);
+    const normQuery = normalizeForSearch(fullQuery);
     const reference = /^([a-z0-9_][a-z0-9_-]{0,47})#([a-f0-9]{6}|[a-f0-9]{12})$/.exec(normQuery);
     const backlink = /^\[\[[a-z0-9_][a-z0-9_-]{0,47}\]\]$/.test(normQuery);
     const terms = Array.from(
@@ -377,58 +439,57 @@ export class CeraStore {
     const page = opts.page ?? 1;
     if (!Number.isSafeInteger(page) || page < 1) throw new Error("Expected a positive page number.");
 
-    const scoreText = (haystack: string, entryId?: string): number => {
-      if (reference) return entryId === reference[2] ? 1 : 0;
-      if (backlink) return normalizeForSearch(haystack).includes(normQuery) ? 1 : 0;
-      if (!terms.length) return 0;
-      const norm = normalizeForSearch(haystack);
-      if (!norm) return 0;
-      let score = 0;
-      let matched = 0;
-      if (normQuery.length >= 3 && norm.includes(normQuery)) {
-        score += 8;
-      }
-      const words = norm.split(/[^a-z0-9_#-]+/);
-      for (const term of terms) {
-        if (words.some((w) => w === term || w.startsWith(term))) {
-          score += 3.5;
-          matched += 1;
-        } else if (norm.includes(term)) {
-          score += 1.5;
-          matched += 1;
-        }
-      }
-      const concepts = related?.score(words) ?? 0;
-      if (matched === 0 && !concepts) return 0;
-      score += concepts * 1.4;
-      if (terms.length > 1 && matched === terms.length) score += 4;
-      return score;
-    };
-
-    const lookup = reference ? ["!" + reference[2]] : backlink ? [normQuery] : [...terms, ...(related?.roots ?? [])];
-    let hits: SearchHit[] = [];
+    const wanted = subjectTerms(terms);
+    const lookup = reference ? ["!" + reference[2]] : backlink ? [normQuery] : [...wanted, ...(related?.roots ?? [])];
+    const items: { tablet: TabletView; archive: TabletEntry[] }[] = [];
+    const unreadable: UnreadableTablet[] = [];
+    let noteCount = 0;
     for await (const id of scope ? [scope] : this.tabletIds()) {
       if (reference && reference[1] !== id) continue;
-      const item = rank
-        ? await this.snapshot(id, Infinity, true, true)
-        : await this.withTabletLock(id, () => indexedSearch(
+      try {
+        if (rank) {
+          const item = await this.snapshot(id, Infinity, !scope, true);
+          if (!item) continue;
+          tablets.push(item.tablet);
+          noteCount += item.tablet.entries.length + item.archive.length;
+          items.push(item);
+          continue;
+        }
+        const item = await this.withTabletLock(id, () => indexedSearch(
           id, this.tabletPath(id), this.archivePath(id), this.indexPath(id), this.vault, lookup,
           async count => {
-            const tablet = await this.readTablet(id, true);
+            const tablet = await this.readTablet(id, !scope);
             return tablet ? this.toView(tablet, count) : null;
           }
         ));
-      if (!item) continue;
-      tablets.push("stats" in item ? item.stats : item.tablet);
-      const { tablet: t, archive: archived } = item;
-      if (!t) continue;
+        if (!item) continue;
+        tablets.push(item.stats);
+        noteCount += item.stats.activeCount + item.stats.archivedCount;
+        if (item.tablet) items.push({ tablet: item.tablet, archive: item.archive });
+      } catch (error) {
+        if (scope) throw error;
+        unreadable.push({ id, error: (error as Error).message });
+      }
+    }
+    // Every note that can match a term is loaded, so the counts are exact without reading the rest.
+    const corpus = reference || backlink ? [] : items.flatMap(({ tablet: t, archive }) =>
+      [...t.entries, ...archive.filter(a => typeof a?.text === "string")].map(e => (scope ? "" : t.id + " ") + e.text));
+    const score = createScorer(normQuery, wanted, corpus, noteCount, related?.score);
+    const scoreText = (haystack: string, entryId?: string, labels?: string): number => {
+      if (reference) return entryId === reference[2] ? 1 : 0;
+      if (backlink) return normalizeForSearch(haystack).includes(normQuery) ? 1 : 0;
+      return score(haystack, labels);
+    };
+
+    let hits: SearchHit[] = [];
+    for (const { tablet: t, archive: archived } of items) {
       const metaText = scope ? t.summary : `${t.id} ${t.title} ${t.summary} ${t.tags.join(" ")}`;
       const prefix = scope ? "" : t.id + " ";
       const metaScore = scoreText(metaText);
       const start = hits.length;
 
       for (const e of t.entries) {
-        const s = scoreText(`${prefix}${e.kind} ${e.agent} ${e.text}`, e.id);
+        const s = scoreText(prefix + e.text, e.id, `${e.kind} ${e.agent}`);
         if (s > 0 || rank) {
           hits.push({
             tabletId: t.id,
@@ -446,7 +507,7 @@ export class CeraStore {
       }
 
       for (const h of t.handoffs) {
-        const s = scoreText(`${prefix}${taskRoute(h)} ${h.task}`, h.id);
+        const s = scoreText(prefix + h.task, h.id, taskRoute(h));
         if (s > 0) {
           hits.push({
             tabletId: t.id,
@@ -464,7 +525,7 @@ export class CeraStore {
 
       for (const a of archived) {
         if (!a || typeof a.text !== "string") continue;
-        const s = scoreText(`${prefix}${a.kind || ""} ${a.agent || ""} ${a.text}`, a.id);
+        const s = scoreText(prefix + a.text, a.id, `${a.kind || ""} ${a.agent || ""}`);
         if (s > 0 || rank) {
           hits.push({
             tabletId: t.id,
@@ -499,7 +560,7 @@ export class CeraStore {
     let warning = "";
     if (rank && hits.length) {
       try {
-        const scores = await similarities(this.vault.encrypted ? null : this.rootDir, rawQuery, hits.map(h => h.text));
+        const scores = await similarities(this.vault.encrypted ? null : this.rootDir, fullQuery, hits.map(h => h.text));
         hits = hits.filter((hit, i) => {
           if (hit.score < 8 && scores[i] < 0.35) return false;
           hit.score = Math.min(1, hit.score / 16) + scores[i] * 2 + (hit.kind === "decision" ? 0.05 : 0);
@@ -517,7 +578,7 @@ export class CeraStore {
     const top = hits.slice((page - 1) * limit, page * limit);
     const hasMore = page * limit < hits.length;
     const wire = warning + (page > 1 && !top.length ? "SEARCH: (no more results)" : renderSearchWire(rawQuery, top))
-      + (hasMore ? `\nMORE: page=${page + 1}` : "");
+      + (hasMore ? `\nMORE: page=${page + 1}` : "") + unreadableNotice(unreadable);
     const tokensSent = estimateTokens(wire) + CERA_TOOL_SCHEMA_TOKENS;
     const corpusTokens = await this.estimateTotalCorpusTokens(tablets);
     const baseline = TRADITIONAL_TOOL_SCHEMA_TOKENS + corpusTokens;
@@ -553,12 +614,12 @@ export class CeraStore {
     }
 
     const caller = opts.agent ? agentName(opts.agent) : undefined;
-    const tablets = await this.listTablets();
+    const { tablets, unreadable } = await this.inspectTablets();
     const wire = renderMapWire(tablets, {
       forAgent: caller,
       includeCold: opts.includeCold,
       page: opts.page,
-    });
+    }) + unreadableNotice(unreadable);
     const tokensSent = estimateTokens(wire) + CERA_TOOL_SCHEMA_TOKENS;
     const corpusTokens = await this.estimateTotalCorpusTokens(tablets);
     const baseline = TRADITIONAL_TOOL_SCHEMA_TOKENS + corpusTokens;
@@ -581,7 +642,7 @@ export class CeraStore {
   // A revision alone cannot prove this agent has seen these sources on this server.
   async readNotes(id: string | undefined, refs: string[] | string, agent?: string, since?: number) {
     const caller = agentName(agent || "user");
-    const tablet = id === undefined ? undefined : slugify(id);
+    const tablet = id === undefined ? undefined : await this.resolveSlug(id);
     const watch = typeof refs === "string" ? refs
       : "@" + crypto.createHash("sha256").update(JSON.stringify([tablet, refs])).digest("base64url").slice(0, 12);
     const key = JSON.stringify([caller, watch]);
@@ -622,7 +683,7 @@ export class CeraStore {
   }
 
   async resumeTablet(id: string, opts: { agent?: string; since?: number } = {}): Promise<string> {
-    const slug = slugify(id);
+    const slug = await this.resolveSlug(id);
     const agent = agentName(opts.agent || "user");
     if (opts.since !== undefined && (!Number.isSafeInteger(opts.since) || opts.since < 0)) {
       throw new Error("Expected a non-negative revision.");
@@ -633,9 +694,13 @@ export class CeraStore {
       this.recentReads.delete(key);
       return tablet ? `${slug} sealed` : `${slug} not found`;
     }
-    const profile = slug === "profile" ? "" : recentProfile(await this.getTablet("profile"));
+    const unreadable: UnreadableTablet[] = [];
+    const profile = slug === "profile" ? "" : recentProfile(await this.getTablet("profile").catch((error: Error) => {
+      unreadable.push({ id: "profile", error: error.message });
+      return null;
+    }));
     const state = { tablet, profile };
-    const wire = resumeWire(state, agent, opts.since, this.recentReads.get(key));
+    const wire = resumeWire(state, agent, opts.since, this.recentReads.get(key)) + unreadableNotice(unreadable);
     this.recentReads.delete(key);
     this.recentReads.set(key, state);
     if (this.recentReads.size > 32) this.recentReads.delete(this.recentReads.keys().next().value!);
@@ -656,7 +721,7 @@ export class CeraStore {
     tokensSaved: number;
   } | null> {
     const caller = agentName(opts.agent || "user");
-    const slug = slugify(id);
+    const slug = await this.resolveSlug(id);
     const updated = await this.withTabletLock(slug, async () => {
       await this.ensureDirs();
       const tablet = await this.readTablet(slug);
@@ -675,8 +740,8 @@ export class CeraStore {
 
     if (!updated) return null;
     const { view, archiveTail } = updated;
-    const wire = renderTabletWire(view, { archiveTail, forAgent: caller });
-    const allTablets = await this.listTablets();
+    const { tablets: allTablets, unreadable } = await this.inspectTablets();
+    const wire = renderTabletWire(view, { archiveTail, forAgent: caller }) + unreadableNotice(unreadable);
     const tokensSent = estimateTokens(wire) + CERA_TOOL_SCHEMA_TOKENS;
     const baseline =
       TRADITIONAL_TOOL_SCHEMA_TOKENS + (await this.estimateTotalCorpusTokens(allTablets));
@@ -712,8 +777,9 @@ export class CeraStore {
     resolveIds?: string[];
     tags?: string[];
     slot?: number | null;
-  }): Promise<SaveResult> {
-    const slug = slugify(params.tablet);
+  }): Promise<SaveResult & { unresolvedIds?: string[]; olderId?: string }> {
+    const hint: { older?: string } = {};
+    const slug = await this.resolveSlug(params.tablet, !params.requireOpen, hint);
     const agent = agentName(params.agent || "agent");
     const kind = params.kind ?? "fact";
     if (!isEntryKind(kind)) throw new Error("Expected kind fact, decision, next or gotcha.");
@@ -721,10 +787,12 @@ export class CeraStore {
     const texts = (typeof params.text === "string" ? [params.text] : params.text).map(t => t.trim());
     if (!texts.length || texts.some(t => !t)) throw new Error("Entry text cannot be empty.");
     if (texts.length > 128) throw new Error("At most 128 notes per batch.");
+    assertStorable(...texts, agent, params.summary, params.title, ...(params.tags ?? []));
     const text = texts[0];
-    const resolveSet = new Set(
-      (params.resolveIds || []).map((id) => id.trim().replace(/^#/, "")).filter(Boolean)
-    );
+    // Accepts an ID, #ID or the tablet#ID reference that save returns. A reference to another tablet never matches.
+    const resolveRefs = (params.resolveIds || []).map((id) => id.trim()).filter(Boolean);
+    const resolveId = (ref: string) => ref.startsWith(slug + "#") ? ref.slice(slug.length + 1) : ref.replace(/^#/, "");
+    const resolveSet = new Set(resolveRefs.map(resolveId));
 
     const result = await this.withTabletLock(slug, async () => {
       await this.ensureDirs();
@@ -783,6 +851,8 @@ export class CeraStore {
         }
       }
 
+      const unresolvedIds = resolveRefs.filter(ref => !resolved.some(e => e.id === resolveId(ref)));
+
       const entries = texts.map((body, i) => ({
         id: shortId(), rev: tablet.rev + i + 1, kind, text: body, agent, at: now,
       }));
@@ -816,6 +886,8 @@ export class CeraStore {
         ...(batch && { batch: entries }),
         archivedThisWrite: overflow.length,
         resolvedCount: resolved.length,
+        ...(unresolvedIds.length && { unresolvedIds }),
+        ...(hint.older && { olderId: hint.older }),
         concurrentUpdates,
       };
     });
@@ -829,7 +901,7 @@ export class CeraStore {
       detail: `[${kind}]${batch ? " ×" + texts.length : ""} ${clampText(text, 64)}`,
       tokensSent,
       tokensSaved: 450,
-    });
+    }, result.tablet.createdAt);
 
     return result;
   }
@@ -841,9 +913,10 @@ export class CeraStore {
     to: string;
     task: string;
   }): Promise<{ tablet: TabletView; handoff: Handoff }> {
-    const slug = slugify(params.tablet);
+    const slug = await this.resolveSlug(params.tablet, !params.requireOpen);
     const from = agentName(params.from || "agent");
     const to = agentName(params.to || "any");
+    assertStorable(params.task, from, to);
     const task = params.task.trim().replace(/\s+/g, " ");
     if (task.length > 4096) throw new Error("Task exceeds 4096 characters. Split it into smaller tasks.");
     if (!task) throw new Error("Handoff task cannot be empty.");
@@ -897,7 +970,7 @@ export class CeraStore {
       detail: `${from} -> ${to}: ${clampText(task, 60)}`,
       tokensSent: estimateTokens(task) + 35,
       tokensSaved: 800,
-    });
+    }, out.tablet.createdAt);
 
     return out;
   }
@@ -905,7 +978,7 @@ export class CeraStore {
   async setHandoffProgress(params: {
     tablet: string; handoffId: string; agent: string; stage: "received" | "working" | "release";
   }): Promise<TabletView> {
-    const slug = slugify(params.tablet);
+    const slug = await this.resolveSlug(params.tablet);
     const agent = agentName(params.agent);
     const { handoffId, stage } = params;
     if (agent === "any" || !["received", "working", "release"].includes(stage)) {
@@ -916,7 +989,7 @@ export class CeraStore {
       const task = tablet?.handoffs.find(h => h.id === handoffId);
       if (!tablet || tablet.sealed || !task || task.status !== "open") throw new Error("No such open task on an unsealed tablet.");
       const owner = task.progress?.owner ?? task.to;
-      if (owner !== "any" && owner !== agent) throw new Error(`Task assigned to ${owner}.`);
+      if (owner !== "any" && !sameAgent(owner, agent)) throw new Error(`Task assigned to ${owner}.`);
       if (stage === (task.progress?.stage ?? "release")) return { view: await this.toView(tablet), changed: false };
       if (stage === "received" && task.progress?.stage === "working") throw new Error("Task already in progress.");
       const at = new Date().toISOString();
@@ -937,7 +1010,7 @@ export class CeraStore {
     agent?: string;
     consoleOverride?: boolean;
   }): Promise<TabletView | null> {
-    const slug = slugify(params.tablet);
+    const slug = await this.resolveSlug(params.tablet);
     const agent = agentName(params.agent || "agent");
     const updated = await this.withTabletLock(slug, async () => {
       const tablet = await this.readTablet(slug);
@@ -946,7 +1019,7 @@ export class CeraStore {
       if (!target) return null;
       if (target.status === "done") return { tablet: await this.toView(tablet), changed: false };
       const owner = target.progress?.owner ?? target.to;
-      if (owner !== "any" && owner !== agent && !params.consoleOverride) {
+      if (owner !== "any" && !sameAgent(owner, agent) && !params.consoleOverride) {
         throw new Error(`Task assigned to ${owner}.`);
       }
       const now = new Date().toISOString();
@@ -991,7 +1064,8 @@ export class CeraStore {
       summary?: string;
     }
   ): Promise<TabletView | null> {
-    const slug = slugify(id);
+    assertStorable(patch.title, patch.summary);
+    const slug = await this.resolveSlug(id);
     const updated = await this.withTabletLock(slug, async () => {
       const tablet = await this.readTablet(slug);
       if (!tablet) return null;
@@ -1053,20 +1127,42 @@ export class CeraStore {
     return updated;
   }
 
-  async deleteTablet(id: string): Promise<boolean> {
+  /** A damaged tablet is evidence, so removing one takes an explicit `damaged` request. */
+  async deleteTablet(id: string, opts: { damaged?: boolean } = {}): Promise<boolean> {
     const slug = slugify(id);
     if (slug !== id) throw new Error("Use the exact tablet ID to delete it.");
-    return this.withTabletLock(slug, async () => {
-      if (!await this.readTablet(slug)) return false;
-      try {
-        await fs.unlink(this.tabletPath(slug));
-        await fs.unlink(this.archivePath(slug)).catch(() => {});
-        await fs.unlink(this.indexPath(slug)).catch(() => {});
-        return true;
-      } catch {
-        return false;
+    const forget = () => withFileLock(this.lockPath("metrics"), async () => {
+      for (const log of [this.activityPath + ".previous", this.activityPath]) {
+        await redactActivity(log, slug, DELETED_DETAIL, this.vault);
       }
     });
+    const remove = async () => {
+      const file = this.tabletPath(slug);
+      const exists = opts.damaged ? await fs.stat(file).catch(() => null) : await this.readTablet(slug);
+      if (!exists) {
+        // An earlier deletion may have stopped before the log was cleaned.
+        await forget();
+        return false;
+      }
+      // The tablet goes last, so a failed deletion can be repeated and no archive outlives its tablet.
+      const leftover = new RegExp(`^${slug}\\.(?:md|jsonl\\.pending|v1\\.idx)\\.\\d+\\.[a-f0-9]{8}\\.tmp$`);
+      for (const dir of [this.archiveDir, this.tabletsDir, path.dirname(this.indexPath(slug))]) {
+        const names = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return [];
+        });
+        for (const name of names) if (leftover.test(name)) await fs.rm(path.join(dir, name), { force: true });
+      }
+      for (const target of [this.indexPath(slug), this.archivePath(slug) + ".pending", this.archivePath(slug), file]) {
+        await fs.unlink(target).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }
+      await forget();
+      return true;
+    };
+    // Recovery of an interrupted write needs a readable tablet, so a damaged one skips it.
+    return opts.damaged ? withFileLock(this.lockPath(`tablet-${slug}`), remove) : this.withTabletLock(slug, remove);
   }
 
   async getStats(): Promise<CeraStats> {
@@ -1112,12 +1208,13 @@ export class CeraStore {
   }
 
   async getActivity(limit = 30): Promise<ActivityEvent[]> {
-    const recent = (await readTail<ActivityEvent>(this.activityPath, limit, this.vault)).reverse();
-    if (recent.length < limit) {
+    // Rotation between the two reads would return the same rows twice.
+    return withFileLock(this.lockPath("metrics"), async () => {
+      const recent = (await readTail<ActivityEvent>(this.activityPath, limit, this.vault)).reverse();
+      if (recent.length >= limit) return recent;
       const older = await readTail<ActivityEvent>(this.activityPath + ".previous", limit - recent.length, this.vault);
       return recent.concat(older.reverse());
-    }
-    return recent;
+    });
   }
 
   // Separate from modeled savings and legacy operation counts. Never persist argument text here.
@@ -1137,12 +1234,20 @@ export class CeraStore {
     });
   }
 
-  private async recordMetric(evt: Omit<ActivityEvent, "at">): Promise<void> {
+  private async recordMetric(evt: Omit<ActivityEvent, "at">, createdAt?: string): Promise<void> {
     const now = new Date().toISOString();
     const fullEvt: ActivityEvent = { at: now, ...evt };
 
     await withFileLock(this.lockPath("metrics"), async () => {
       await this.ensureDirs();
+      // The tablet may have been deleted since this event. Its text must not come back through the log.
+      if (evt.tablet && await fs.access(this.tabletPath(evt.tablet)).then(() => false, e => e.code === "ENOENT")) {
+        fullEvt.detail = DELETED_DETAIL;
+      } else if (evt.tablet && createdAt) {
+        // Same ID, but another tablet: it was deleted and created again in between.
+        const current = await this.readTablet(evt.tablet).catch(() => undefined);
+        if (current === null || (current && current.createdAt !== createdAt)) fullEvt.detail = DELETED_DETAIL;
+      }
       const stats = await this.getStats();
       if (stats.warning) {
         console.warn(stats.warning);
