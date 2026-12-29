@@ -4,6 +4,7 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { CeraStore } from "./core/store.js";
 import { renderTabletWire } from "./core/format.js";
+import { renderSyncReport, runSyncPeer, sshPeer, syncHomes } from "./core/sync.js";
 import { runMcpStdio } from "./mcp/server.js";
 import {
   getAgentTargets,
@@ -57,6 +58,7 @@ Commands:
   cera encrypt <new-home> <new-key-file>  Copy memory to an encrypted home
   cera backup <new-directory>        Export tablets, tasks and archives
   cera restore <backup> <new-home>   Verify and restore into a fresh directory
+  cera sync <ssh-host> [--dry-run] [--allow-deletes] [--remote-cera path]  Merge memory with another device
   cera doctor                        Show detected/linked agents, console status and token stats
   cera ui [--port 4173] [--no-open]  Launch (or focus) the local Cera Console in your browser
   cera map [--agent name] [--q query] [--tablet id] [--cold] [--page n]  Read the map or focus search
@@ -157,6 +159,25 @@ async function main(): Promise<void> {
     const source = restore ? new CeraStore(path.resolve(pos[1])) : store;
     const count = await source.backup(path.resolve(pos[restore ? 2 : 1]), restore);
     console.log(cmd + " complete, tablets: " + count);
+    return;
+  }
+
+  if (cmd === "sync-peer") {
+    await runSyncPeer(store, pos[1], pos[2]);
+    return;
+  }
+
+  if (cmd === "sync") {
+    const known = ["dry-run", "allow-deletes", "remote-cera"];
+    if (pos.length !== 2 || Object.keys(flags).some(key => !known.includes(key) ||
+      (key === "remote-cera") !== (typeof flags[key] === "string"))) {
+      throw new Error("Use cera sync <ssh-host> [--dry-run] [--allow-deletes] [--remote-cera path]");
+    }
+    const command = typeof flags["remote-cera"] === "string" ? flags["remote-cera"] : undefined;
+    const report = await syncHomes(store, sshPeer(pos[1], { command }), {
+      dryRun: flags["dry-run"] === true, allowDeletes: flags["allow-deletes"] === true,
+    });
+    console.log(renderSyncReport(report, pos[1]));
     return;
   }
 

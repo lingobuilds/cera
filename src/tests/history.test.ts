@@ -243,7 +243,11 @@ test("cached searches detect same-size edits and other writers", async t => {
   assert.equal((await store.searchMemory("summer")).hits[0].source, "archive");
   const file = path.join(store.archiveDir, "demo.jsonl");
   await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("summer", "spring"));
-  await assert.rejects(store.searchMemory("spring"), /integrity/);
+  // Global search names the damaged tablet and goes on. Asking for that tablet still fails.
+  const found = await store.searchMemory("spring");
+  assert.deepEqual(found.hits, []);
+  assert.match(found.wire, /UNREADABLE.*demo/);
+  await assert.rejects(store.searchMemory("spring", { tablet: "demo" }), /integrity/);
 });
 
 test("activity rotation retains recent history and caps new agent buckets", async t => {
