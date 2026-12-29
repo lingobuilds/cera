@@ -1,5 +1,6 @@
 import { indexedSearch } from "./search-index.js";
 import { Vault } from "./vault.js";
+import { mergeTablet, stateDigest, SyncBase, SyncTablet } from "./merge.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -114,6 +115,10 @@ export class CeraStore {
     this.locksDir = path.join(rootDir, ".locks");
     this.statsPath = path.join(rootDir, "stats.json");
     this.activityPath = path.join(rootDir, "activity.jsonl");
+  }
+
+  get encrypted(): boolean {
+    return this.vault.encrypted;
   }
 
   async ensureDirs(): Promise<void> {
@@ -1146,8 +1151,75 @@ export class CeraStore {
     return updated;
   }
 
+  // Caller holds the tablet lock.
+  private async readForSync(id: string): Promise<SyncTablet | null> {
+    const tablet = await this.readTablet(id);
+    if (!tablet) return null;
+    const rows = await readAllArchive<TabletEntry>(this.archivePath(id), true, this.vault);
+    return { tablet, archive: [...new Map(rows.map(e => [e.id, e])).values()] };
+  }
+
+  /** Every tablet with its whole archive. A damaged one stops the sync, so it never looks deleted. */
+  async syncSnapshot(): Promise<SyncTablet[]> {
+    const result: SyncTablet[] = [];
+    for await (const id of this.tabletIds()) {
+      const item = await this.withTabletLock(id, () => this.readForSync(id));
+      if (item) result.push(item);
+    }
+    return result;
+  }
+
+  mergeForSync(a: SyncTablet | null, b: SyncTablet | null, base: SyncBase | null) {
+    return mergeTablet(a, b, base, coolOverflow);
+  }
+
+  /**
+   * Brings one tablet to the merged state. `expected` is what this home held when the plan was made:
+   * writes since then are merged in, and a tablet that changed since then is not deleted.
+   */
+  async applySync(id: string, incoming: SyncTablet | null, expected: SyncBase | null): Promise<string[]> {
+    if (slugify(id) !== id) throw new Error("Invalid tablet ID in sync.");
+    const outcome = await this.withTabletLock(id, async () => {
+      await this.ensureDirs();
+      const live = await this.readForSync(id);
+      const { value, conflicts } = this.mergeForSync(live, incoming, expected);
+      if (!value) return { conflicts, remove: live };
+      if (live && stateDigest(live) === stateDigest(value)) return { conflicts };
+      const kept = new Set([...value.tablet.entries, ...value.archive].map(e => e.id));
+      // Merging only adds notes. Missing ones mean the tablet was deleted and created again elsewhere.
+      if (live && [...live.tablet.entries, ...live.archive].some(e => !kept.has(e.id))) return { conflicts, remove: live, again: true };
+
+      const rev = (live?.tablet.rev ?? 0) + 1;
+      const own = new Map(live?.tablet.entries.map(e => [e.id, e.rev]));
+      const stored = new Set(live?.archive.map(e => e.id));
+      // Revisions count this home's writes. Arriving notes get the new one, so agents here see them as new.
+      const localRev = (e: TabletEntry): TabletEntry => {
+        const { rev: _, ...note } = e;
+        const known = own.has(e.id) ? own.get(e.id) : rev;
+        return known === undefined ? note : { ...note, rev: known };
+      };
+      const tablet: Tablet = {
+        ...value.tablet, id, rev, slot: live?.tablet.slot ?? null, entries: value.tablet.entries.map(localRev),
+      };
+      await this.persistTablet(tablet, undefined, value.archive.filter(e => !stored.has(e.id)).map(localRev));
+      return { conflicts };
+    });
+    if (outcome.remove) {
+      const state = stateDigest(outcome.remove);
+      const unchanged = async () => {
+        const live = await this.readForSync(id);
+        return !live || stateDigest(live) === state;
+      };
+      await this.deleteTablet(id, { when: unchanged });
+      if (outcome.again || await this.withTabletLock(id, () => this.readTablet(id))) {
+        return [...outcome.conflicts, ...await this.applySync(id, incoming, outcome.again ? null : expected)];
+      }
+    }
+    return outcome.conflicts;
+  }
+
   /** A damaged tablet is evidence, so removing one takes an explicit `damaged` request. */
-  async deleteTablet(id: string, opts: { damaged?: boolean } = {}): Promise<boolean> {
+  async deleteTablet(id: string, opts: { damaged?: boolean; when?: () => Promise<boolean> } = {}): Promise<boolean> {
     const slug = slugify(id);
     if (slug !== id) throw new Error("Use the exact tablet ID to delete it.");
     const forget = () => withFileLock(this.lockPath("metrics"), async () => {
@@ -1172,6 +1244,8 @@ export class CeraStore {
       return found;
     };
     const remove = async () => {
+      // Checked under the lock, so a note saved in between is not lost.
+      if (opts.when && !await opts.when()) return false;
       const exists = opts.damaged ? await fs.stat(file).catch(() => null) : await this.readTablet(slug);
       // An earlier deletion may have stopped halfway.
       if (!exists) return clean();
