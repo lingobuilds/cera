@@ -9,6 +9,7 @@ type Index = {
   archiveStamp: string;
   activeTokens: number;
   archivedCount: number;
+  activeCount: number;
   active: string[];
   offsets: number[];
   blocks: Record<string, number[]>;
@@ -104,18 +105,19 @@ export async function indexedSearch(
     if (raw[64] === "\n" && contentDigest(raw.slice(65)) === raw.slice(0, 64)) index = JSON.parse(raw.slice(65));
   } catch { /* Missing or unreadable cache. */ }
   let tablet: TabletView | null = null;
-  if (!index || index.tabletStamp !== tabletStamp || index.archiveStamp !== archiveStamp) {
+  if (!index || index.tabletStamp !== tabletStamp || index.archiveStamp !== archiveStamp || index.activeCount === undefined) {
     const rebuild = !index || index.archiveStamp !== archiveStamp;
-    index = { activeTokens: 0, archivedCount: 0, offsets: [], active: [], blocks: {}, ...index, tabletStamp, archiveStamp };
+    index = { activeTokens: 0, activeCount: 0, archivedCount: 0, offsets: [], active: [], blocks: {}, ...index, tabletStamp, archiveStamp };
     if (rebuild) await buildArchive(archive, vault, index, id);
     tablet = await load(index.archivedCount);
     if (!tablet) return null;
     index.activeTokens = tablet.activeTokens;
+    index.activeCount = tablet.entries.length;
     index.active = activeKeys(tablet);
     const raw = JSON.stringify(index);
     await vault.write(file, contentDigest(raw) + "\n" + raw).catch(() => console.warn("Search index could not be saved."));
   }
-  const stats = { activeTokens: index.activeTokens, archivedCount: index.archivedCount };
+  const stats = { activeTokens: index.activeTokens, archivedCount: index.archivedCount, activeCount: index.activeCount };
   const candidates = new Set<number>();
   let active = false;
   for (const term of terms) {
