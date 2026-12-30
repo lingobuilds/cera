@@ -121,7 +121,7 @@ Linked clients launch `cera mcp` over stdio. A separate background service is op
 
 ## Supported Agents
 
-`cera init` auto-detects and safely links (with `.cera.bak` backups and clean `cera unlink` support):
+`cera init` auto-detects and safely links (with clean `cera unlink` support; `.cera.bak` keeps the original file, `.cera.latest.bak` the version before the latest change):
 
 - **Claude Code** (`~/.claude.json` + `~/.claude/CLAUDE.md`)
 - **Claude Desktop** (`claude_desktop_config.json`)

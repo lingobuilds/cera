@@ -67,6 +67,12 @@ Commands:
 `);
 }
 
+/** One agent's failure must not stop the others, but the command still fails. */
+function reportAgentFailure(label: string, error: unknown): void {
+  console.error(`[FAILED]   ${label.padEnd(15)} ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}
+
 async function promptYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -127,12 +133,20 @@ async function launchConsole(opts: {
 async function main(): Promise<void> {
   const { pos, flags } = parseFlags(process.argv.slice(2));
   const cmd = pos[0] || "help";
-  const store = new CeraStore();
 
   if (flags.help || pos.includes("-h")) {
     printHelp();
     return;
   }
+
+  // Restoring must work when the usual home is lost, so it never opens that home.
+  if (cmd === "restore") {
+    if (pos.length !== 3) throw new Error("Use cera restore <backup> <new-home>");
+    const count = await new CeraStore(path.resolve(pos[1])).backup(path.resolve(pos[2]), true);
+    console.log("restore complete, tablets: " + count);
+    return;
+  }
+  const store = new CeraStore();
 
   if (cmd === "mcp") {
     await runMcpStdio(store, flags.lite === true, typeof flags.agent === "string" ? flags.agent : undefined);
@@ -151,12 +165,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "backup" || cmd === "restore") {
-    const restore = cmd === "restore";
-    if (pos.length !== (restore ? 3 : 2)) throw new Error("Use cera backup <new-directory> or cera restore <backup> <new-home>");
-    const source = restore ? new CeraStore(path.resolve(pos[1])) : store;
-    const count = await source.backup(path.resolve(pos[restore ? 2 : 1]), restore);
-    console.log(cmd + " complete, tablets: " + count);
+  if (cmd === "backup") {
+    if (pos.length !== 2) throw new Error("Use cera backup <new-directory>");
+    const count = await store.backup(path.resolve(pos[1]));
+    console.log("backup complete, tablets: " + count);
     return;
   }
 
@@ -299,19 +311,25 @@ async function main(): Promise<void> {
       return;
     }
 
+    let linkedCount = 0;
     for (const t of chosen) {
-      const res = await linkAgent(t, path.resolve(__filename), {
-        dryRun,
-        lite: flags.lite === true,
-        skipRules: Boolean(flags["no-rules"]),
-      });
-      console.log(
-        `${dryRun ? "[DRY-RUN]" : "[LINKED] "} ${t.label.padEnd(15)} -> ${res.configPath}${res.rulePath && !flags["no-rules"] ? ` (+rule)` : ""}`
-      );
+      try {
+        const res = await linkAgent(t, path.resolve(__filename), {
+          dryRun,
+          lite: flags.lite === true,
+          skipRules: Boolean(flags["no-rules"]),
+        });
+        linkedCount++;
+        console.log(
+          `${dryRun ? "[DRY-RUN]" : "[LINKED] "} ${t.label.padEnd(15)} -> ${res.configPath}${res.rulePath && !flags["no-rules"] ? ` (+rule)` : ""}`
+        );
+      } catch (error) {
+        reportAgentFailure(t.label, error);
+      }
     }
 
     if (!dryRun) {
-      console.log(`\nDone — linked ${chosen.length} ${chosen.length === 1 ? "agent" : "agents"}.`);
+      console.log(`\nDone — linked ${linkedCount} ${linkedCount === 1 ? "agent" : "agents"}.`);
       console.log("Console: run 'cera ui' anytime to check agents, tablets, handoffs & token savings.");
       if (!noOpen && process.stdin.isTTY && process.stdout.isTTY) {
         const shouldOpen = await promptYesNo("Open the Cera console in your browser now? [Y/n] ");
@@ -333,8 +351,12 @@ async function main(): Promise<void> {
     const allTargets = getAgentTargets();
     for (const t of allTargets) {
       if (filterSet && !filterSet.has(t.id)) continue;
-      const res = await unlinkAgent(t, { sharedTargets: allTargets });
-      if (res.removed) console.log(`[UNLINKED] ${t.label.padEnd(15)} -> ${res.configPath}`);
+      try {
+        const res = await unlinkAgent(t, { sharedTargets: allTargets });
+        if (res.removed) console.log(`[UNLINKED] ${t.label.padEnd(15)} -> ${res.configPath}`);
+      } catch (error) {
+        reportAgentFailure(t.label, error);
+      }
     }
     return;
   }
@@ -352,8 +374,9 @@ async function main(): Promise<void> {
     const usage = stats.warning ?? `calls: ${stats.totalCalls} | estimated savings: ${stats.savingsPct}% (${stats.tokensSaved} tok)`;
     console.log(`tablets: ${tablets.length} (${tablets.filter((t) => t.band !== "cold").length} warm) | ${usage}\n`);
     for (const s of statuses) {
-      const stateTag = s.linked ? "LINKED  " : s.detected ? "DETECTED" : "not found";
+      const stateTag = s.configError ? "UNREADABLE" : s.linked ? "LINKED  " : s.detected ? "DETECTED" : "not found";
       console.log(`  [${stateTag}] ${s.label.padEnd(15)} ${s.configPath}`);
+      if (s.configError) console.log(`    ${s.configError}`);
     }
     console.log(
       runningUi
