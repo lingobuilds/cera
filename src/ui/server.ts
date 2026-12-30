@@ -19,6 +19,16 @@ import { EntryKind } from "../core/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+/** Converting a wrong type would act on something the caller never named. */
+function checkBody(body: Record<string, unknown>, types: Record<string, "string" | "number" | "boolean">, required: string[] = []): void {
+  for (const [key, type] of Object.entries(types)) {
+    const value = body[key];
+    if (value === undefined ? required.includes(key) : typeof value !== type && !(key === "slot" && value === null)) {
+      throw new Error(`Expected ${key} to be a ${type}.`);
+    }
+  }
+}
+
 function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let raw = "";
@@ -33,7 +43,9 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
     req.on("end", () => {
       if (!raw.trim()) return resolve({});
       try {
-        resolve(JSON.parse(raw) as Record<string, unknown>);
+        const body: unknown = JSON.parse(raw);
+        if (!body || typeof body !== "object" || Array.isArray(body)) return reject(new Error("Expected a JSON object"));
+        resolve(body as Record<string, unknown>);
       } catch {
         reject(new Error("Invalid JSON"));
       }
@@ -368,6 +380,10 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/save") {
         const body = await readJsonBody(req);
+        checkBody(body, {
+          tablet: "string", text: "string", kind: "string", agent: "string", title: "string", summary: "string", slot: "number",
+          createOnly: "boolean", requireOpen: "boolean",
+        }, ["tablet", "text"]);
         const resSave = await opts.store.saveEntry({
           coalesceRetry: body.requireOpen === true,
           createOnly: body.createOnly === true,
@@ -378,7 +394,7 @@ export async function startUiServer(opts: {
           agent: String(body.agent || "console"),
           title: typeof body.title === "string" ? body.title : undefined,
           summary: typeof body.summary === "string" ? body.summary : undefined,
-          slot: typeof body.slot === "number" ? body.slot : undefined,
+          slot: body.slot === null || typeof body.slot === "number" ? body.slot : undefined,
         });
         sendJson(res, 200, resSave);
         return;
@@ -386,6 +402,9 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/handoff") {
         const body = await readJsonBody(req);
+        checkBody(body, {
+          tablet: "string", doneId: "string", task: "string", from: "string", to: "string", requireOpen: "boolean",
+        }, body.doneId ? ["tablet"] : ["tablet", "task"]);
         if (typeof body.doneId === "string" && body.doneId) {
           const updated = await opts.store.completeHandoff({
             tablet: String(body.tablet || ""),
@@ -409,6 +428,10 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/tablet/state") {
         const body = await readJsonBody(req);
+        checkBody(body, {
+          id: "string", slot: "number", pinned: "boolean", sealed: "boolean", reheat: "boolean",
+          resolveNext: "string", title: "string", summary: "string",
+        }, ["id"]);
         const id = String(body.id || "");
         const updated = await opts.store.updateTabletState(id, {
           slot: body.slot === null || typeof body.slot === "number" ? body.slot : undefined,
@@ -433,6 +456,7 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/agents/toggle") {
         const body = await readJsonBody(req);
+        checkBody(body, { id: "string", enable: "boolean" }, ["id", "enable"]);
         const id = String(body.id || "");
         const enable = Boolean(body.enable);
         const allTargets = getAgentTargets(opts.agentHome, opts.agentEnv);
@@ -466,6 +490,7 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/agents/verify") {
         const body = await readJsonBody(req);
+        checkBody(body, { id: "string" });
         const rawId = typeof body.id === "string" ? body.id.trim() : "";
         let agentId: AgentId | undefined;
         if (rawId) {

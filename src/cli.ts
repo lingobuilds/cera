@@ -18,19 +18,41 @@ import { EntryKind } from "./core/types.js";
 
 const __filename = fileURLToPath(import.meta.url);
 
+/** Every command with its options: `on` ones are switches, `value` ones need text. */
+const COMMANDS: Record<string, { on?: string[]; value?: string[] }> = {
+  mcp: { on: ["lite"], value: ["agent"] },
+  init: { on: ["all", "lite", "dry-run", "no-rules", "no-open"], value: ["agents"] },
+  unlink: { value: ["agents"] },
+  encrypt: {}, backup: {}, restore: {}, doctor: {},
+  ui: { on: ["no-open"], value: ["port"] },
+  map: { on: ["cold"], value: ["agent", "q", "tablet", "page"] },
+  open: { on: ["archive"], value: ["agent"] },
+  save: { value: ["kind", "resolve", "agent", "summary", "title"] },
+  handoff: { value: ["from"] },
+  done: { value: ["agent"] },
+};
+const SWITCHES = new Set(["help", ...Object.values(COMMANDS).flatMap(c => c.on ?? [])]);
+
 function parseFlags(argv: string[]): { pos: string[]; flags: Record<string, string | boolean> } {
   const pos: string[] = [];
-  const flags: Record<string, string | boolean> = {};
+  const flags: Record<string, string | boolean> = Object.create(null);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) {
+    if (a === "--") {
+      pos.push(...argv.slice(i + 1));
+      break;
+    }
+    // Later on it can be part of a note.
+    if (a === "-h" && pos.length <= 1) {
+      flags.help = true;
+    } else if (a.startsWith("--")) {
       const [key, ...inline] = a.slice(2).split("=");
       if (inline.length) {
         flags[key] = inline.join("=");
         continue;
       }
       const next = argv[i + 1];
-      if (next && !next.startsWith("--")) {
+      if (!SWITCHES.has(key) && next && !next.startsWith("--")) {
         flags[key] = next;
         i++;
       } else {
@@ -41,6 +63,25 @@ function parseFlags(argv: string[]): { pos: string[]; flags: Record<string, stri
     }
   }
   return { pos, flags };
+}
+
+function checkFlags(cmd: string, flags: Record<string, string | boolean>): void {
+  const { on = [], value = [] } = COMMANDS[cmd];
+  for (const [key, given] of Object.entries(flags)) {
+    if (on.includes(key)) {
+      if (given !== true) throw new Error(`Use --${key} without a value.`);
+    } else if (!value.includes(key)) {
+      throw new Error(`Unknown option '--${key}' for cera ${cmd}. Run 'cera help'. Put -- before note text that starts with dashes.`);
+    } else if (typeof given !== "string" || !given.trim()) {
+      throw new Error(`Expected --${key} with a value.`);
+    }
+  }
+}
+
+function positive(flag: string, value: string, max = Number.MAX_SAFE_INTEGER): number {
+  const n = Number(value);
+  if (!/^\d+$/.test(value) || n < 1 || n > max) throw new Error(`Invalid --${flag} '${value}'.`);
+  return n;
 }
 
 function printHelp(): void {
@@ -64,7 +105,7 @@ Commands:
   cera open <tablet> [--archive]                Open and warm a single tablet
   cera save <tablet> <text> [--kind decision|fact|next|gotcha] [--resolve id1,id2] [--agent name]
   cera handoff <tablet> [<to> <task>] [--from name]  List or send tasks
-  cera done <tablet> <handoffId> --agent name    Mark a handoff completed
+  cera done <tablet> <handoffId> --agent name    Mark a handoff completed, also as <tablet#handoffId>
 `);
 }
 
@@ -157,10 +198,14 @@ async function main(): Promise<void> {
   const { pos, flags } = parseFlags(process.argv.slice(2));
   const cmd = pos[0] || "help";
 
-  if (flags.help || pos.includes("-h")) {
+  if (flags.help || cmd === "help") {
     printHelp();
     return;
   }
+  if (!Object.hasOwn(COMMANDS, cmd)) throw new Error(`Unknown command '${cmd}'. Run 'cera help'.`);
+  checkFlags(cmd, flags);
+  const most: Record<string, number> = { mcp: 1, doctor: 1, ui: 1, map: 1, open: 2, done: 3 };
+  if (pos.length > (most[cmd] ?? Infinity)) throw new Error(`Unexpected argument '${pos[most[cmd]]}' for cera ${cmd}. Run 'cera help'.`);
 
   // Restoring must work when the usual home is lost, so it never opens that home.
   if (cmd === "restore") {
@@ -169,15 +214,11 @@ async function main(): Promise<void> {
     console.log("restore complete, tablets: " + count);
     return;
   }
-  const store = new CeraStore();
+  // Linking agents and reading the help must work without the key of an encrypted home.
+  const store = cmd === "init" || cmd === "unlink" ? null! : new CeraStore();
 
   if (cmd === "mcp") {
     await runMcpStdio(store, flags.lite === true, typeof flags.agent === "string" ? flags.agent : undefined);
-    return;
-  }
-
-  if (cmd === "help" || cmd === "-h" || cmd === "--help") {
-    printHelp();
     return;
   }
 
@@ -196,26 +237,20 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "map") {
-    if (flags.tablet !== undefined) {
-      if (typeof flags.tablet !== "string") throw new Error("Use --tablet id.");
-      if (flags.q === undefined) {
-        console.log(await store.resumeTablet(flags.tablet, { agent: typeof flags.agent === "string" ? flags.agent : "cli" }));
+    const agent = typeof flags.agent === "string" ? flags.agent : "cli";
+    const query = typeof flags.q === "string" ? flags.q : undefined;
+    const page = typeof flags.page === "string" ? positive("page", flags.page) : undefined;
+    if (typeof flags.tablet === "string") {
+      if (flags.cold) throw new Error("Use --cold without --tablet.");
+      if (query === undefined) {
+        if (page !== undefined) throw new Error("Use --page with the map or a search.");
+        console.log(await store.resumeTablet(flags.tablet, { agent }));
         return;
       }
-      if (typeof flags.q !== "string") throw new Error("Use --q query.");
-      const result = await store.searchMemory(flags.q, { tablet: flags.tablet,
-        agent: typeof flags.agent === "string" ? flags.agent : "cli",
-        page: flags.page === undefined ? 1 : Number(String(flags.page)) });
-      console.log(result.wire);
+      console.log((await store.searchMemory(query, { tablet: flags.tablet, agent, page })).wire);
       return;
     }
-    const res = await store.getMap({
-      agent: typeof flags.agent === "string" ? flags.agent : "cli",
-      includeCold: Boolean(flags.cold),
-      query: typeof flags.q === "string" ? flags.q : undefined,
-      page: flags.page === undefined ? undefined : Number(String(flags.page)),
-    });
-    console.log(res.wire);
+    console.log((await store.getMap({ agent, includeCold: flags.cold === true, query, page })).wire);
     return;
   }
 
@@ -244,6 +279,7 @@ async function main(): Promise<void> {
       typeof flags.resolve === "string"
         ? flags.resolve.split(",").map((s) => s.trim()).filter(Boolean)
         : undefined;
+    if (resolveIds && !resolveIds.length) throw new Error("Expected --resolve with a value.");
     const res = await store.saveEntry({
       coalesceRetry: true,
       tablet,
@@ -262,6 +298,8 @@ async function main(): Promise<void> {
     console.log(
       `SAVED ${res.tablet.id} rev:${res.tablet.rev} (${res.tablet.activeTokens} tok${extra.length ? `, ${extra.join(", ")}` : ""}) ${res.tablet.id}#${res.entry.id}`
     );
+    if (res.olderId) console.log(`OLDER TABLET ${res.olderId} may hold earlier notes under this name.`);
+    if (res.unresolvedIds) console.log("NOT RESOLVED (not active here): " + res.unresolvedIds.join(", "));
     return;
   }
 
@@ -287,8 +325,9 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "done") {
-    const tablet = pos[1];
-    const id = pos[2];
+    // Accepts the tablet#ID form that Cera prints.
+    const hash = pos.length === 2 ? pos[1].indexOf("#") : -1;
+    const [tablet, id] = hash < 0 ? pos.slice(1) : [pos[1].slice(0, hash), pos[1].slice(hash + 1)];
     if (!tablet || !id) throw new Error("Usage: cera done <tablet> <handoffId>");
     const res = await store.completeHandoff({ tablet, handoffId: id, agent: typeof flags.agent === "string" ? flags.agent : "cli" });
     if (!res) {
@@ -296,18 +335,15 @@ async function main(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    console.log(`DONE handoff #${id} on ${res.id}`);
+    console.log(`DONE handoff #${id.slice(id.indexOf("#") + 1)} on ${res.id}`);
     return;
   }
 
   let filterSet: Set<string> | undefined;
   if (cmd === "init" || cmd === "unlink") {
-    const allowed = cmd === "init" ? ["agents", "all", "dry-run", "no-rules", "no-open", "lite"] : ["agents"];
-    if (pos.length !== 1 || Object.keys(flags).some(key =>
-      !allowed.includes(key) || (key !== "agents" && flags[key] !== true)
-    )) throw new Error(`Invalid arguments for ${cmd}. Run 'cera help'.`);
-    if (flags.agents !== undefined) {
-      if (flags.all || typeof flags.agents !== "string") throw new Error("Expected --agents name[,name].");
+    if (pos.length !== 1) throw new Error(`Invalid arguments for ${cmd}. Run 'cera help'.`);
+    if (typeof flags.agents === "string") {
+      if (flags.all) throw new Error("Use --agents or --all, not both.");
       filterSet = new Set(flags.agents.split(",").map(s => s.trim().toLowerCase()));
       const targets = getAgentTargets();
       for (const id of filterSet) {
@@ -358,7 +394,7 @@ async function main(): Promise<void> {
         const shouldOpen = await promptYesNo("Open the Cera console in your browser now? [Y/n] ");
         if (shouldOpen) {
           await launchConsole({
-            store,
+            store: new CeraStore(),
             port: 4173,
             explicitPort: false,
             noOpen: false,
@@ -385,10 +421,10 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "doctor") {
-    const [statuses, stats, tablets, runningUi] = await Promise.all([
+    const [statuses, stats, { tablets, unreadable }, runningUi] = await Promise.all([
       inspectAgents(),
       store.getStats(),
-      store.listTablets(),
+      store.inspectTablets(),
       findRunningUiServer(store.rootDir),
     ]);
     console.log(`cera home: ${store.rootDir}`);
@@ -397,6 +433,7 @@ async function main(): Promise<void> {
     if (stats.mcp) console.log(`Measured MCP o200k_base · ${stats.mcp.calls} calls · ${stats.mcp.arguments} argument tokens · ${stats.mcp.replies} reply tokens`);
     const usage = stats.warning ?? `calls: ${stats.totalCalls} | estimated savings: ${stats.savingsPct}% (${stats.tokensSaved} tok)`;
     console.log(`tablets: ${tablets.length} (${tablets.filter((t) => t.band !== "cold").length} warm) | ${usage}\n`);
+    for (const t of unreadable) console.log(`  [UNREADABLE] tablet ${t.id}: ${t.error}`);
     for (const s of statuses) {
       const stateTag = s.configError ? "UNREADABLE" : s.linked ? "LINKED  " : s.detected ? "DETECTED" : "not found";
       console.log(`  [${stateTag}] ${s.label.padEnd(15)} ${s.configPath}`);
@@ -412,17 +449,14 @@ async function main(): Promise<void> {
 
   if (cmd === "ui") {
     const explicitPort = typeof flags.port === "string";
-    const parsedPort = explicitPort ? Number(flags.port) : 4173;
+    const port = typeof flags.port === "string" ? positive("port", flags.port, 65535) : 4173;
     await launchConsole({
       store,
-      port: Number.isFinite(parsedPort) ? parsedPort : 4173,
+      port,
       explicitPort,
       noOpen: Boolean(flags["no-open"]),
     });
-    return;
   }
-
-  throw new Error(`Unknown command '${cmd}'. Run 'cera help'.`);
 }
 
 main().catch((err) => {

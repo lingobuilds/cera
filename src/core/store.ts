@@ -81,6 +81,22 @@ export interface UnreadableTablet {
   error: string;
 }
 
+/** The ID in `ID`, `#ID` or `tablet#ID`. Null when the reference names another tablet. */
+function localReference(ref: string, slug: string, name: string): string | null {
+  const trimmed = ref.trim();
+  const hash = trimmed.indexOf("#");
+  if (hash < 0) return trimmed;
+  const prefix = trimmed.slice(0, hash);
+  if (prefix && prefix !== slug && prefix !== name.trim()) {
+    let same = false;
+    try {
+      same = slugify(prefix) === slug || slugify(prefix) === slugify(name);
+    } catch { /* non-slugifiable prefix */ }
+    if (!same) return null;
+  }
+  return trimmed.slice(hash + 1);
+}
+
 function unreadableNotice(items: UnreadableTablet[]): string {
   if (!items.length) return "";
   const more = items.length > 5 ? ` +${items.length - 5} more` : "";
@@ -456,7 +472,9 @@ export class CeraStore {
     const rawQuery = clampText(fullQuery, 120); // Only shortens what is echoed back.
     const scope = opts.tablet === undefined ? undefined : await this.resolveSlug(opts.tablet);
     const normQuery = normalizeForSearch(fullQuery);
-    const reference = /^([a-z0-9_][a-z0-9_-]{0,47})#([a-f0-9]{6}|[a-f0-9]{12})$/.exec(normQuery);
+    // Tablet names can hold letters that the search form folds, such as the first one of Ödeme.
+    const named = /^([\p{L}\p{N}_][\p{L}\p{N}_-]{0,47})#([a-f0-9]{6}|[a-f0-9]{12})$/iu.exec(fullQuery.normalize("NFC").trim());
+    const reference = named && [await this.resolveSlug(named[1]).catch(() => normalizeForSearch(named[1])), named[2].toLowerCase()];
     const backlink = /^\[\[[a-z0-9_][a-z0-9_-]{0,47}\]\]$/.test(normQuery);
     const terms = Array.from(
       new Set(normQuery.split(/[^a-z0-9_#-]+/).filter((t) => t.length >= 2 || /^\d$/.test(t)))
@@ -469,12 +487,12 @@ export class CeraStore {
     if (!Number.isSafeInteger(page) || page < 1) throw new Error("Expected a positive page number.");
 
     const wanted = subjectTerms(terms);
-    const lookup = reference ? ["!" + reference[2]] : backlink ? [normQuery] : [...wanted, ...(related?.roots ?? [])];
+    const lookup = reference ? ["!" + reference[1]] : backlink ? [normQuery] : [...wanted, ...(related?.roots ?? [])];
     const items: { tablet: TabletView; archive: TabletEntry[] }[] = [];
     const unreadable: UnreadableTablet[] = [];
     let noteCount = 0;
     for await (const id of scope ? [scope] : this.tabletIds()) {
-      if (reference && reference[1] !== id) continue;
+      if (reference && reference[0] !== id) continue;
       try {
         if (rank) {
           const item = await this.snapshot(id, Infinity, !scope, true);
@@ -505,7 +523,7 @@ export class CeraStore {
       [...t.entries, ...archive.filter(a => typeof a?.text === "string")].map(e => (scope ? "" : t.id + " ") + e.text));
     const score = createScorer(normQuery, wanted, corpus, noteCount, related?.score);
     const scoreText = (haystack: string, entryId?: string, labels?: string): number => {
-      if (reference) return entryId === reference[2] ? 1 : 0;
+      if (reference) return entryId === reference[1] ? 1 : 0;
       if (backlink) return normalizeForSearch(haystack).includes(normQuery) ? 1 : 0;
       return score(haystack, labels);
     };
@@ -606,7 +624,7 @@ export class CeraStore {
     });
     const top = hits.slice((page - 1) * limit, page * limit);
     const hasMore = page * limit < hits.length;
-    const wire = warning + (page > 1 && !top.length ? "SEARCH: (no more results)" : renderSearchWire(rawQuery, top))
+    const wire = warning + (page > 1 && !top.length ? "SEARCH: (no more results)" : renderSearchWire(rawQuery, top, reference?.join("#")))
       + (hasMore ? `\nMORE: page=${page + 1}` : "") + unreadableNotice(unreadable);
     const tokensSent = estimateTokens(wire) + CERA_TOOL_SCHEMA_TOKENS;
     const corpusTokens = await this.estimateTotalCorpusTokens(tablets);
@@ -823,8 +841,8 @@ export class CeraStore {
     const text = texts[0];
     // Accepts an ID, #ID or the tablet#ID reference that save returns. A reference to another tablet never matches.
     const resolveRefs = (params.resolveIds || []).map((id) => id.trim()).filter(Boolean);
-    const resolveId = (ref: string) => ref.startsWith(slug + "#") ? ref.slice(slug.length + 1) : ref.replace(/^#/, "");
-    const resolveSet = new Set(resolveRefs.map(resolveId));
+    const resolveId = (ref: string) => localReference(ref, slug, params.tablet);
+    const resolveSet = new Set(resolveRefs.map(resolveId).filter(id => id !== null));
 
     const result = await this.withTabletLock(slug, async () => {
       await this.ensureDirs();
@@ -1014,7 +1032,8 @@ export class CeraStore {
   }): Promise<TabletView> {
     const slug = await this.resolveSlug(params.tablet);
     const agent = agentName(params.agent);
-    const { handoffId, stage } = params;
+    const { stage } = params;
+    const handoffId = localReference(params.handoffId, slug, params.tablet);
     if (agent === "any" || !["received", "working", "release"].includes(stage)) {
       throw new Error("Provide an individual agent and a valid task stage.");
     }
@@ -1046,10 +1065,11 @@ export class CeraStore {
   }): Promise<TabletView | null> {
     const slug = await this.resolveSlug(params.tablet);
     const agent = agentName(params.agent || "agent");
+    const handoffId = localReference(params.handoffId, slug, params.tablet);
     const updated = await this.withTabletLock(slug, async () => {
       const tablet = await this.readTablet(slug);
       if (!tablet) return null;
-      const target = tablet.handoffs.find((h) => h.id === params.handoffId);
+      const target = tablet.handoffs.find((h) => h.id === handoffId);
       if (!target) return null;
       if (target.status === "done") return { tablet: await this.toView(tablet), changed: false };
       const owner = target.progress?.owner ?? target.to;
@@ -1081,7 +1101,7 @@ export class CeraStore {
       agent,
       action: "done",
       tablet: slug,
-      detail: `completed handoff #${params.handoffId}`,
+      detail: `completed handoff #${handoffId}`,
     });
     return updated.tablet;
   }
