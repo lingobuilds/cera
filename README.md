@@ -16,7 +16,7 @@ Each project has a **wax tablet** (`~/.cera/tablets/*.md`) with a short active s
 
 ## Measured token cost
 
-With [Cera v0.1.1](https://github.com/lingobuilds/cera/tree/v0.1.1), we measured four ways to read the same Cera project in a Turkish sandbox with 30 projects and 12 tasks. The test checked the preference, latest decision, first assigned task and two updates. A brief returns selected context. Open the tablet when you need more detail.
+We measured four ways to read the same Cera project in a Turkish sandbox with 30 projects and 12 tasks. The test checked the preference, latest decision, first assigned task and two updates. A brief returns selected context. Open the tablet when you need more detail.
 
 | Strategy | First check | 10 checks | 10 checks + 1 save |
 |---|---:|---:|---:|
@@ -25,7 +25,7 @@ With [Cera v0.1.1](https://github.com/lingobuilds/cera/tree/v0.1.1), we measured
 | Standard brief + changes | 612 | 912 | **952** |
 | Lite brief + changes | **269** | **569** | 1,120 |
 
-Each cell is the median of three runs with `o200k_base`. Counts include tool definitions, names, JSON arguments and text replies. Lite used **90.0% fewer tokens** than revision-aware map + open for ten checks. Standard cost less when the client also saved a note because Lite had to load the remaining tools.
+Each cell is the median of three runs on [Cera v0.1.1](https://github.com/lingobuilds/cera/tree/v0.1.1) using `o200k_base`. Counts include tool definitions, names, JSON arguments and text replies. Lite used **90.0% fewer tokens** than revision-aware map + open for ten checks. Standard cost less when the client also saved a note because Lite had to load the remaining tools.
 
 Run `npm run build` and then `node scripts/measure-memory.mjs` three times from a v0.1.1 source checkout. Random IDs cause small variations. See the [raw results and scale checks](CERA-SANDBOX.md). Small projects can cost less to read directly.
 
