@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { baseOf, checkSyncTablet, stateDigest, SyncBase, SyncTablet } from "./merge.js";
-import { writeFileAtomic } from "./lock.js";
+import { slugify } from "./format.js";
+import { baseOf, checkSyncTablet, isSyncBase, stateDigest, SyncBase, SyncTablet } from "./merge.js";
+import { withFileLock, writeFileAtomic } from "./lock.js";
 import { CeraStore } from "./store.js";
 
 const VERSION = 1;
@@ -38,6 +39,8 @@ export interface SyncImport {
   version: number;
   peer: string;
   stamp: string;
+  /** The home the plan was made for. Older versions do not send it. */
+  expectedHome?: string;
   changes: SyncChange[];
   agreed: Bases;
 }
@@ -70,6 +73,9 @@ export interface SyncReport {
 }
 
 const syncDir = (store: CeraStore) => path.join(store.rootDir, "sync");
+const syncLock = (store: CeraStore) => path.join(store.locksDir, "sync.lock");
+const SAME_HOME = "Both sides have the same sync ID. This is the same home, or a copy of it: delete the sync folder in the copy.";
+const CHANGED_HOME = "The other device changed during the sync. Please try again.";
 const basePath = (store: CeraStore, peer: string) => path.join(syncDir(store), `base-${peer}.json`);
 
 async function readOptional(file: string): Promise<string | null> {
@@ -79,6 +85,7 @@ async function readOptional(file: string): Promise<string | null> {
   });
 }
 
+// Creating an ID needs the sync lock, or two first syncs can each write their own.
 async function homeId(store: CeraStore, create: true): Promise<string>;
 async function homeId(store: CeraStore, create: boolean): Promise<string | null>;
 async function homeId(store: CeraStore, create: boolean): Promise<string | null> {
@@ -94,6 +101,15 @@ async function homeId(store: CeraStore, create: boolean): Promise<string | null>
   return fresh;
 }
 
+function validTabletId(id: unknown): id is string {
+  try { return typeof id === "string" && slugify(id) === id; } catch { return false; }
+}
+
+function validBases(value: unknown): value is Bases {
+  return Array.isArray(value) && value.every(pair =>
+    Array.isArray(pair) && pair.length === 2 && validTabletId(pair[0]) && isSyncBase(pair[1]));
+}
+
 async function readBase(store: CeraStore, peer: string | null): Promise<BaseFile | null> {
   if (!peer) return null;
   if (!ID_RE.test(peer)) throw new Error("Invalid sync ID from the other device.");
@@ -101,7 +117,7 @@ async function readBase(store: CeraStore, peer: string | null): Promise<BaseFile
   if (raw === null) return null;
   try {
     const base = JSON.parse(raw) as BaseFile;
-    if (base.version === VERSION && typeof base.stamp === "string" && Array.isArray(base.tablets)) return base;
+    if (base.version === VERSION && typeof base.stamp === "string" && validBases(base.tablets)) return base;
   } catch { /* Without a usable base the merge keeps everything. */ }
   return null;
 }
@@ -132,23 +148,29 @@ export function localPeer(store: CeraStore): SyncPeer {
     async apply(request) {
       assertPlain(store);
       if (request?.version !== VERSION) throw new Error("The other device uses another sync version. Update Cera on both.");
-      if (!ID_RE.test(request.peer) || typeof request.stamp !== "string" || !Array.isArray(request.changes) || !Array.isArray(request.agreed)) {
+      if (!ID_RE.test(request.peer) || typeof request.stamp !== "string" || !Array.isArray(request.changes) || !validBases(request.agreed)) {
         throw new Error("Invalid sync request.");
       }
       for (const change of request.changes) {
-        if (change.value) checkSyncTablet(change.value);
+        if (!validTabletId(change?.id) || (change.expected !== null && !isSyncBase(change.expected))) throw new Error("Invalid sync request.");
+        if (change.value !== null) checkSyncTablet(change.value);
         if (change.value && change.value.tablet.id !== change.id) throw new Error("Invalid sync request.");
       }
-      const home = await homeId(store, true);
-      const backup = request.changes.length ? await backUp(store) : null;
-      const conflicts: string[] = [];
-      for (const change of request.changes) {
-        conflicts.push(...await store.applySync(change.id, change.value, change.expected));
-      }
-      // Written last. An interrupted sync leaves two different stamps, and the next one then deletes nothing.
-      const base: BaseFile = { version: VERSION, stamp: request.stamp, tablets: request.agreed };
-      await writeFileAtomic(basePath(store, request.peer), JSON.stringify(base));
-      return { version: VERSION, home, backup, conflicts };
+      return withFileLock(syncLock(store), async () => {
+        const current = await homeId(store, false);
+        if (current === request.peer) throw new Error(SAME_HOME);
+        if (request.expectedHome !== undefined && request.expectedHome !== current) throw new Error(CHANGED_HOME);
+        const home = current ?? await homeId(store, true);
+        const backup = request.changes.length ? await backUp(store) : null;
+        const conflicts: string[] = [];
+        for (const change of request.changes) {
+          conflicts.push(...await store.applySync(change.id, change.value, change.expected));
+        }
+        // Written last. An interrupted sync leaves two different stamps, and the next one then deletes nothing.
+        const base: BaseFile = { version: VERSION, stamp: request.stamp, tablets: request.agreed };
+        await writeFileAtomic(basePath(store, request.peer), JSON.stringify(base));
+        return { version: VERSION, home, backup, conflicts };
+      });
     },
   };
 }
@@ -178,7 +200,7 @@ export async function syncHomes(
     throw new Error("The other device uses another sync version. Update Cera on both.");
   }
   if (own && own === remote.home) {
-    throw new Error("Both sides have the same sync ID. This is the same home, or a copy of it: delete the sync folder in the copy.");
+    throw new Error(SAME_HOME);
   }
   remote.tablets.forEach(checkSyncTablet);
 
@@ -186,6 +208,7 @@ export async function syncHomes(
   const base = new Map(known && known.stamp === remote.stamp ? known.tablets : []);
   const here = new Map((await store.syncSnapshot()).map(t => [t.tablet.id, t]));
   const there = new Map(remote.tablets.map(t => [t.tablet.id, t]));
+  if (there.size !== remote.tablets.length) throw new Error("The other device sent a duplicate tablet.");
 
   const agreed: Bases = [];
   const conflicts: string[] = [];
@@ -218,8 +241,13 @@ export async function syncHomes(
   // The other side goes first: if it is out of reach, this home is still untouched.
   const stamp = crypto.randomBytes(16).toString("hex");
   const request = { version: VERSION, stamp, agreed };
-  const applied = await peer.apply({ ...request, peer: await homeId(store, true), changes: forThere });
+  const self = await withFileLock(syncLock(store), () => homeId(store, true));
+  const applied = await peer.apply({
+    ...request, peer: self, changes: forThere, ...(remote.home ? { expectedHome: remote.home } : {}),
+  });
   if (applied?.version !== VERSION || !ID_RE.test(applied.home)) throw new Error("Unexpected reply from the other device.");
+  if (applied.home === self) throw new Error(SAME_HOME);
+  if (remote.home && applied.home !== remote.home) throw new Error(CHANGED_HOME);
   const local = await localPeer(store).apply({ ...request, peer: applied.home, changes: forHere });
   report.backupThere = applied.backup;
   report.backupHere = local.backup;

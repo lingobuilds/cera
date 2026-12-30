@@ -21,6 +21,15 @@ export interface SyncBase {
   handoffs: [id: string, progress: string][];
 }
 
+export function isSyncBase(value: unknown): value is SyncBase {
+  if (!value || typeof value !== "object") return false;
+  const b = value as Partial<Record<keyof SyncBase, unknown>>;
+  return [b.state, b.createdAt, b.title, b.summary].every(v => typeof v === "string") &&
+    [b.pinned, b.sealed].every(v => typeof v === "boolean") &&
+    Array.isArray(b.handoffs) && b.handoffs.every(pair =>
+      Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === "string"));
+}
+
 export interface MergeResult {
   value: SyncTablet | null;
   conflicts: string[];
@@ -51,6 +60,16 @@ export function baseOf(value: SyncTablet): SyncBase {
 
 const noteKey = (e: TabletEntry) => JSON.stringify([e.id, e.kind, e.text, e.agent, e.at]);
 
+/** Half of a character pair cannot be written as UTF-8 and would come back changed. */
+function hasBrokenText(value: unknown): boolean {
+  let broken = false;
+  JSON.stringify(value, (_, v) => {
+    if (typeof v === "string" && /\p{Cs}/u.test(v)) broken = true;
+    return v;
+  });
+  return broken;
+}
+
 /** Rejects anything from a peer that this home could not store and read back unchanged. */
 export function checkSyncTablet(value: SyncTablet): void {
   const id = value?.tablet?.id;
@@ -63,8 +82,11 @@ export function checkSyncTablet(value: SyncTablet): void {
     const view = (t: Tablet) => JSON.stringify([t.id, t.title, t.summary, t.pinned, t.sealed, t.tags,
       t.createdAt, t.updatedAt, t.lastTouchedAt, t.touchCount, t.entries.map(noteKey),
       t.handoffs.map(h => [h.id, h.from, h.to, h.task, h.status, h.createdAt, h.doneAt ?? null, progressKey(h)])]);
-    const dates = [all.createdAt, all.updatedAt, all.lastTouchedAt, ...all.entries.map(e => e.at)];
-    same = slugify(id) === id && view(read) === view(all) && dates.every(d => Number.isFinite(Date.parse(d)));
+    const dates = [all.createdAt, all.updatedAt, all.lastTouchedAt, ...all.entries.map(e => e.at),
+      ...all.handoffs.flatMap(h => [h.createdAt, h.doneAt, h.progress?.at].filter(d => d !== undefined))];
+    const notes = new Map(all.entries.map(e => [e.id, noteKey(e)]));
+    same = slugify(id) === id && view(read) === view(all) && dates.every(d => Number.isFinite(Date.parse(d!))) &&
+      all.entries.every(e => notes.get(e.id) === noteKey(e)) && !hasBrokenText(all);
   } catch { /* Reported below without echoing peer content. */ }
   if (!same) throw invalid();
 }
@@ -81,8 +103,12 @@ function mergeHandoffs(a: SyncTablet, b: SyncTablet, base: SyncBase | null, conf
       if (!known.has(id)) merged.push((x ?? y)!);
       continue;
     }
+    if (x.task !== y.task || x.from !== y.from || x.to !== y.to) {
+      throw new Error(`Handoff ${a.tablet.id}#${id} differs between the devices. Nothing was changed.`);
+    }
     if (x.status === "done" || y.status === "done") {
-      const done = [x, y].filter(h => h.status === "done").sort((p, q) => byText(p.doneAt ?? "", q.doneAt ?? ""));
+      const done = [x, y].filter(h => h.status === "done")
+        .sort((p, q) => byText(p.doneAt ?? "", q.doneAt ?? "") || byText(progressKey(p), progressKey(q)));
       merged.push(done[0]);
       continue;
     }
@@ -99,9 +125,64 @@ function mergeHandoffs(a: SyncTablet, b: SyncTablet, base: SyncBase | null, conf
       }
     }
   }
-  const done = merged.filter(h => h.status === "done").sort((p, q) => byText(q.doneAt ?? "", p.doneAt ?? ""));
+  const done = merged.filter(h => h.status === "done")
+    .sort((p, q) => byText(q.doneAt ?? "", p.doneAt ?? "") || byText(q.id, p.id));
   const expired = new Set(done.slice(MAX_DONE));
   return merged.filter(h => !expired.has(h)).sort((p, q) => byText(p.createdAt, q.createdAt) || byText(p.id, q.id));
+}
+
+/**
+ * Sorts notes oldest-first while preserving each device's relative order for same-timestamp batches.
+ * Commutative: equal-timestamp constraints are the symmetric union of both sides' chains, resolved
+ * via Kahn's algorithm breaking ties (and any conflicting cycle) by note ID.
+ */
+function orderNotes(list: TabletEntry[], seqA: string[], seqB: string[]): TabletEntry[] {
+  if (list.length <= 1) return list;
+  const groups = new Map<string, TabletEntry[]>();
+  for (const e of list) {
+    let g = groups.get(e.at);
+    if (!g) groups.set(e.at, g = []);
+    g.push(e);
+  }
+  const result: TabletEntry[] = [];
+  for (const at of [...groups.keys()].sort(byText)) {
+    const group = groups.get(at)!;
+    if (group.length === 1) {
+      result.push(group[0]);
+      continue;
+    }
+    const byId = new Map(group.map(e => [e.id, e]));
+    const adj = new Map<string, Set<string>>();
+    const inDeg = new Map<string, number>();
+    for (const id of byId.keys()) {
+      adj.set(id, new Set());
+      inDeg.set(id, 0);
+    }
+    for (const seq of [seqA, seqB]) {
+      let prev: string | undefined;
+      for (const id of seq) {
+        if (!byId.has(id)) continue;
+        if (prev !== undefined && prev !== id && !adj.get(prev)!.has(id)) {
+          adj.get(prev)!.add(id);
+          inDeg.set(id, inDeg.get(id)! + 1);
+        }
+        prev = id;
+      }
+    }
+    const remaining = new Set(byId.keys());
+    while (remaining.size > 0) {
+      let ready = [...remaining].filter(id => inDeg.get(id) === 0);
+      if (ready.length === 0) ready = [...remaining];
+      ready.sort(byText);
+      const pick = ready[0];
+      result.push(byId.get(pick)!);
+      remaining.delete(pick);
+      for (const next of adj.get(pick)!) {
+        inDeg.set(next, inDeg.get(next)! - 1);
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -135,7 +216,9 @@ export function mergeTablet(
   }
   // A note that one device resolved or cooled is no longer active on either.
   const archived = new Set([...a.archive, ...b.archive].map(e => e.id));
-  const oldestFirst = (list: TabletEntry[]) => list.sort((x, y) => byText(x.at, y.at));
+  const sequence = (x: SyncTablet) => [...new Set([...x.archive, ...x.tablet.entries].map(e => e.id))];
+  const [seqA, seqB] = [sequence(a), sequence(b)];
+  const oldestFirst = (list: TabletEntry[]) => orderNotes(list, seqA, seqB);
 
   const newer = (byText(s.updatedAt, t.updatedAt) || byText(stateA, stateB)) >= 0 ? s : t;
   const pick = <T>(get: (x: Tablet) => T, before: T | undefined, seen: (v: T) => T): T =>

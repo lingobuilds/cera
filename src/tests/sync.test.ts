@@ -7,12 +7,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CeraStore } from "../core/store.js";
-import { stateDigest } from "../core/merge.js";
+import { MAX_TABLET_ACTIVE_CHARS, measureEntriesChars } from "../core/format.js";
+import { checkSyncTablet, mergeTablet, stateDigest, SyncTablet } from "../core/merge.js";
+import { Handoff, Tablet, TabletEntry } from "../core/types.js";
 import { localPeer, sshPeer, syncHomes, SyncPeer } from "../core/sync.js";
 
-async function pair(t: TestContext) {
+async function tempDir(t: TestContext): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-sync-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function pair(t: TestContext) {
+  const dir = await tempDir(t);
   const [pc, vds] = [new CeraStore(path.join(dir, "pc")), new CeraStore(path.join(dir, "vds"))];
   return { dir, pc, vds, sync: (opts = {}) => syncHomes(pc, localPeer(vds), opts) };
 }
@@ -247,4 +254,319 @@ test("cera sync works through ssh, ignores login output and explains an old remo
   await assert.rejects(run("vds", "--remote-cera", path.join(bin, "old")), /too old for sync/);
   await assert.rejects(run("vds", "--remote-cera", path.join(bin, "yok")), /not found on vds/);
   await assert.rejects(run("vds", "--dryrun"), /Use cera sync/);
+});
+
+test("sync preserves batch note order when both devices change a tablet and stays commutative", async t => {
+  const { pc, vds, sync } = await pair(t);
+  await pc.saveEntry({ tablet: "batch", text: "seed" });
+  await sync();
+
+  // Save a 12-note batch on PC (all share the same timestamp with random IDs) while VDS also writes.
+  const steps = Array.from({ length: 12 }, (_, i) => `step-${String(i).padStart(2, "0")}`);
+  await pc.saveEntry({ tablet: "batch", text: steps, agent: "claude" });
+  await vds.saveEntry({ tablet: "batch", text: "vds-side", agent: "codex" });
+  await sync();
+  await same(pc, vds);
+
+  for (const home of [pc, vds]) {
+    const snap = (await home.getTabletWithArchive("batch", Infinity))!;
+    const ordered = [...snap.archive, ...snap.tablet.entries].map(e => e.text).filter(txt => txt.startsWith("step-"));
+    assert.deepEqual(ordered, steps);
+  }
+
+  // Same-timestamp batches from both devices preserve each batch's internal order and merge commutatively.
+  const now = "2026-12-30T00:00:00.000Z";
+  const make = (entries: TabletEntry[]): SyncTablet => ({
+    tablet: {
+      id: "demo", title: "Demo", summary: "S", slot: null, pinned: false, sealed: false, rev: 1,
+      tags: [], createdAt: now, updatedAt: now, lastTouchedAt: now, touchCount: 1,
+      activeAgent: null, entries, handoffs: [],
+    },
+    archive: [],
+  });
+  const note = (id: string, text: string): TabletEntry => ({ id, kind: "fact", agent: "a", at: now, text });
+  const left = make([note("ffffffffffff", "L1"), note("111111111111", "L2"), note("888888888888", "L3")]);
+  const right = make([note("eeeeeeeeeeee", "R1"), note("222222222222", "R2")]);
+  const cool = (tablet: Tablet): TabletEntry[] => {
+    const overflow: TabletEntry[] = [];
+    while (tablet.entries.length > 1 && measureEntriesChars(tablet.entries) + tablet.summary.length > MAX_TABLET_ACTIVE_CHARS) {
+      overflow.push(...tablet.entries.splice(0, 1));
+    }
+    return overflow;
+  };
+  const ab = mergeTablet(structuredClone(left), structuredClone(right), null, cool).value!;
+  const ba = mergeTablet(structuredClone(right), structuredClone(left), null, cool).value!;
+  assert.equal(stateDigest(ab), stateDigest(ba));
+  assert.deepEqual(ab.tablet.entries.map(e => e.id), ba.tablet.entries.map(e => e.id));
+  const labels = ab.tablet.entries.map(e => e.text);
+  assert.deepEqual(labels.filter(x => x.startsWith("L")), ["L1", "L2", "L3"]);
+  assert.deepEqual(labels.filter(x => x.startsWith("R")), ["R1", "R2"]);
+});
+
+test("mergeTablet breaks same-timestamp overflow ties commutatively", () => {
+  const now = "2026-12-30T00:00:00.000Z";
+  const makeTablet = (entries: TabletEntry[]): SyncTablet => {
+    const tablet: Tablet = {
+      id: "demo",
+      title: "Demo",
+      summary: "Summary",
+      slot: null,
+      pinned: false,
+      sealed: false,
+      rev: 1,
+      tags: [],
+      createdAt: now,
+      updatedAt: now,
+      lastTouchedAt: now,
+      touchCount: 1,
+      activeAgent: null,
+      entries,
+      handoffs: [],
+    };
+    return { tablet, archive: [] };
+  };
+  const note = (id: string, label: string): TabletEntry => ({
+    id,
+    kind: "fact",
+    agent: "codex",
+    at: now,
+    text: `${label} ${"x".repeat(200)}`,
+  });
+  // Together these 10 notes exceed MAX_TABLET_ACTIVE_CHARS and all share the same timestamp.
+  const left = makeTablet([
+    note("000000000001", "L1"),
+    note("000000000003", "L2"),
+    note("000000000005", "L3"),
+    note("000000000007", "L4"),
+    note("000000000009", "L5"),
+  ]);
+  const right = makeTablet([
+    note("000000000002", "R1"),
+    note("000000000004", "R2"),
+    note("000000000006", "R3"),
+    note("000000000008", "R4"),
+    note("00000000000a", "R5"),
+  ]);
+  const cool = (tablet: Tablet): TabletEntry[] => {
+    const overflow: TabletEntry[] = [];
+    while (tablet.entries.length > 1 && measureEntriesChars(tablet.entries) + tablet.summary.length > MAX_TABLET_ACTIVE_CHARS) {
+      overflow.push(...tablet.entries.splice(0, 1));
+    }
+    return overflow;
+  };
+
+  const ab = mergeTablet(structuredClone(left), structuredClone(right), null, cool);
+  const ba = mergeTablet(structuredClone(right), structuredClone(left), null, cool);
+  assert.ok(ab.value && ba.value);
+  assert.ok(ab.value.archive.length > 0, "test setup must trigger overflow");
+  assert.equal(stateDigest(ab.value), stateDigest(ba.value));
+});
+
+test("concurrent initial syncs on the same home agree on one sync ID", async t => {
+  const dir = await tempDir(t);
+  const pc = new CeraStore(path.join(dir, "pc"));
+  const vdsA = new CeraStore(path.join(dir, "vds-a"));
+  const vdsB = new CeraStore(path.join(dir, "vds-b"));
+  await vdsA.saveEntry({ tablet: "a", text: "from a" });
+  await vdsB.saveEntry({ tablet: "b", text: "from b" });
+
+  // Align both syncs right after export so both enter homeId(pc, true) concurrently.
+  let waiting = 2;
+  let release = () => {};
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const aligned = (store: CeraStore) => {
+    const peer = localPeer(store);
+    return {
+      ...peer,
+      export: async (id: string | null) => {
+        const res = await peer.export(id);
+        if (--waiting === 0) release();
+        await barrier;
+        return res;
+      },
+    };
+  };
+
+  await Promise.all([
+    syncHomes(pc, aligned(vdsA)),
+    syncHomes(pc, aligned(vdsB)),
+  ]);
+
+  const pcId = (await fs.readFile(path.join(pc.rootDir, "sync", "id"), "utf8")).trim();
+  const baseA = await fs.readdir(path.join(vdsA.rootDir, "sync"));
+  const baseB = await fs.readdir(path.join(vdsB.rootDir, "sync"));
+  assert.ok(baseA.includes(`base-${pcId}.json`), `vdsA base files (${baseA.join(", ")}) must match pc sync/id ${pcId}`);
+  assert.ok(baseB.includes(`base-${pcId}.json`), `vdsB base files (${baseB.join(", ")}) must match pc sync/id ${pcId}`);
+});
+
+test("mergeTablet breaks same-millisecond completed handoff expiration ties commutatively", () => {
+  const now = "2026-12-30T00:00:00.000Z";
+  const makeHandoff = (id: string): Handoff => ({
+    id, from: "claude", to: "codex", task: `task ${id}`, status: "done", createdAt: now, doneAt: now,
+  });
+  const makeTablet = (handoffs: Handoff[]): SyncTablet => ({
+    tablet: {
+      id: "ho", title: "ho", summary: "s", slot: null, pinned: false, sealed: false, rev: 1,
+      tags: [], createdAt: now, updatedAt: now, lastTouchedAt: now, touchCount: 1, activeAgent: null,
+      entries: [], handoffs,
+    },
+    archive: [],
+  });
+  const left = makeTablet(Array.from({ length: 8 }, (_, i) => makeHandoff(`a0000${i}`)));
+  const right = makeTablet(Array.from({ length: 8 }, (_, i) => makeHandoff(`b0000${i}`)));
+  const ab = mergeTablet(structuredClone(left), structuredClone(right), null, () => []);
+  const ba = mergeTablet(structuredClone(right), structuredClone(left), null, () => []);
+  assert.ok(ab.value && ba.value);
+  assert.equal(ab.value.tablet.handoffs.length, 10);
+  assert.equal(stateDigest(ab.value), stateDigest(ba.value));
+});
+
+test("sync validates deletion IDs before mutating tablets", async t => {
+  const dir = await tempDir(t);
+  const src = new CeraStore(path.join(dir, "src"));
+  const dst = new CeraStore(path.join(dir, "dst"));
+  await src.saveEntry({ tablet: "good", text: "hello", agent: "codex" });
+  const [snap] = await src.syncSnapshot();
+
+  // An invalid deletion ID later in the batch must fail before writing earlier tablets or backups.
+  await assert.rejects(
+    localPeer(dst).apply({
+      version: 1,
+      peer: "a".repeat(32),
+      stamp: "b".repeat(32),
+      changes: [
+        { id: "good", value: snap, expected: null },
+        { id: "../evil", value: null, expected: null },
+      ],
+      agreed: [],
+    }),
+    /Invalid/
+  );
+  assert.equal(await dst.getTablet("good"), null, "first tablet must not be partially applied");
+  assert.deepEqual(await fs.readdir(path.join(dst.rootDir, "sync", "backups")).catch(() => []), []);
+});
+
+test("sync recovers from a corrupted base file", async t => {
+  const dir = await tempDir(t);
+  const src = new CeraStore(path.join(dir, "src"));
+  const dst = new CeraStore(path.join(dir, "dst"));
+  await src.saveEntry({ tablet: "good", text: "hello", agent: "codex" });
+  // A corrupted sync/base-*.json (e.g. non-array handoffs) must fall back to a full merge instead of crashing.
+  await syncHomes(src, localPeer(dst));
+  const syncFiles = await fs.readdir(path.join(src.rootDir, "sync"));
+  const baseFile = path.join(src.rootDir, "sync", syncFiles.find(f => f.startsWith("base-"))!);
+  const parsed = JSON.parse(await fs.readFile(baseFile, "utf8"));
+  parsed.tablets[0][1].handoffs = 123;
+  await fs.writeFile(baseFile, JSON.stringify(parsed));
+
+  await src.saveEntry({ tablet: "good", text: "from src", agent: "codex" });
+  await dst.saveEntry({ tablet: "good", text: "from dst", agent: "claude" });
+  await syncHomes(src, localPeer(dst));
+  const merged = await dst.getTablet("good");
+  assert.ok(merged?.entries.some(e => e.text === "from src"));
+  assert.ok(merged?.entries.some(e => e.text === "from dst"));
+});
+
+test("sync refuses syncing a fresh home with itself before creating a self-referential base", async t => {
+  const dir = await tempDir(t);
+  const fresh1 = new CeraStore(path.join(dir, "fresh1"));
+  await fresh1.saveEntry({ tablet: "demo", text: "only home", agent: "codex" });
+
+  await assert.rejects(syncHomes(fresh1, localPeer(fresh1)), /same sync ID/i);
+  const syncFiles1 = await fs.readdir(path.join(fresh1.rootDir, "sync")).catch(() => []);
+  assert.ok(
+    !syncFiles1.some(f => f.startsWith("base-")),
+    `self-sync must not write a base file, found: ${syncFiles1.join(", ")}`
+  );
+
+  // Also test the legacy export-only peer path (no digests method).
+  const fresh2 = new CeraStore(path.join(dir, "fresh2"));
+  await fresh2.saveEntry({ tablet: "demo", text: "only home", agent: "codex" });
+  const peer2 = localPeer(fresh2);
+  const legacySelf: SyncPeer = { export: peer2.export, apply: peer2.apply };
+  await assert.rejects(syncHomes(fresh2, legacySelf), /same sync ID/i);
+  const syncFiles2 = await fs.readdir(path.join(fresh2.rootDir, "sync")).catch(() => []);
+  assert.ok(
+    !syncFiles2.some(f => f.startsWith("base-")),
+    `legacy self-sync must not write a base file, found: ${syncFiles2.join(", ")}`
+  );
+});
+
+test("checkSyncTablet rejects unpaired surrogates and invalid handoff timestamps before sync can brick a tablet", async t => {
+  const dir = await tempDir(t);
+  const src = new CeraStore(path.join(dir, "src"));
+  const dst = new CeraStore(path.join(dir, "dst"));
+  const first = await src.saveEntry({ tablet: "demo", text: "archived note", agent: "codex" });
+  await src.saveEntry({ tablet: "demo", text: "active note", resolveIds: [first.entry.id], agent: "codex" });
+  await src.addHandoff({ tablet: "demo", from: "claude", to: "codex", task: "ship" });
+  const [snap] = await src.syncSnapshot();
+
+  // Lone surrogate in active note text must be rejected before applySync writes UTF-8 U+FFFD and breaks noteDigest.
+  const badActive = structuredClone(snap);
+  badActive.tablet.entries[0].text = "broken \ud83e";
+  assert.throws(() => checkSyncTablet(badActive), /invalid tablet/i);
+  await assert.rejects(
+    localPeer(dst).apply({
+      version: 1, peer: "a".repeat(32), stamp: "b".repeat(32),
+      changes: [{ id: "demo", value: badActive, expected: null }], agreed: [],
+    }),
+    /invalid tablet/i
+  );
+  assert.equal(await dst.getTablet("demo"), null);
+
+  // Lone surrogate in archive text, title, summary, or handoff task must also be rejected.
+  const badArchive = structuredClone(snap);
+  badArchive.archive[0].text = "bad archive \ud83e";
+  assert.throws(() => checkSyncTablet(badArchive), /invalid tablet/i);
+
+  const badTitle = structuredClone(snap);
+  badTitle.tablet.title = "Title \ud83e";
+  assert.throws(() => checkSyncTablet(badTitle), /invalid tablet/i);
+
+  const badHandoffDate = structuredClone(snap);
+  badHandoffDate.tablet.handoffs[0].createdAt = "not-a-date";
+  assert.throws(() => checkSyncTablet(badHandoffDate), /invalid tablet/i);
+});
+
+test("checkSyncTablet rejects conflicting duplicate note IDs within a peer payload", async t => {
+  const dir = await tempDir(t);
+  const src = new CeraStore(path.join(dir, "src"));
+  await src.saveEntry({ tablet: "dup", text: "original text", agent: "codex" });
+  const [snap] = await src.syncSnapshot();
+
+  // Same ID in active entries and archive with differing text must be rejected.
+  const crossDup = structuredClone(snap);
+  crossDup.archive = [{ ...crossDup.tablet.entries[0], text: "mutated text" }];
+  assert.throws(() => checkSyncTablet(crossDup), /invalid tablet/i);
+
+  // Duplicate ID inside archive with differing text must also be rejected.
+  const archiveDup = structuredClone(snap);
+  const note = archiveDup.tablet.entries[0];
+  archiveDup.tablet.entries = [];
+  archiveDup.archive = [
+    { ...note, text: "first copy" },
+    { ...note, text: "second copy" },
+  ];
+  assert.throws(() => checkSyncTablet(archiveDup), /invalid tablet/i);
+});
+
+test("export-only fallback sync rejects duplicate tablet IDs before mutating either home", async t => {
+  const dir = await tempDir(t);
+  const storeA = new CeraStore(path.join(dir, "a"));
+  const storeB = new CeraStore(path.join(dir, "b"));
+  await storeA.saveEntry({ tablet: "demo", text: "from A", agent: "codex" });
+  await storeB.saveEntry({ tablet: "demo", text: "from B", agent: "claude" });
+
+  const realPeer = localPeer(storeB);
+  const legacyDupPeer: SyncPeer = {
+    async export(peer) {
+      const res = await realPeer.export(peer);
+      return { ...res, tablets: [...res.tablets, res.tablets[0]] };
+    },
+    apply: req => realPeer.apply(req),
+  };
+
+  await assert.rejects(syncHomes(storeA, legacyDupPeer), /duplicate tablet|inconsistent sync snapshot/i);
+  assert.equal((await storeA.getTablet("demo"))?.entries.length, 1);
+  assert.equal((await storeB.getTablet("demo"))?.entries.length, 1);
 });
