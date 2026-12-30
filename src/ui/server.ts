@@ -259,15 +259,15 @@ export async function startUiServer(opts: {
         const query = urlObj.searchParams.get("q")?.trim();
         if (!query) throw new Error("Missing search query.");
         const page = Number(urlObj.searchParams.get("page") ?? 1);
-        const { hits, hasMore } = await opts.store.searchMemory(query, { page, limit: 20, recordUsage: false });
-        return sendJson(res, 200, { hits, hasMore });
+        const { hits, hasMore, unreadable } = await opts.store.searchMemory(query, { page, limit: 20, recordUsage: false });
+        return sendJson(res, 200, { hits, hasMore, unreadable });
       }
 
       if (method === "GET" && pathname === "/api/state") {
         const activityLimit = Number(urlObj.searchParams.get("activity") || 25);
         if (!Number.isSafeInteger(activityLimit) || activityLimit < 1) throw new Error("Invalid activity limit.");
-        const [tablets, stats, activity, agents] = await Promise.all([
-          opts.store.listTablets(),
+        const [{ tablets, unreadable }, stats, activity, agents] = await Promise.all([
+          opts.store.inspectTablets(),
           opts.store.getStats(),
           opts.store.getActivity(activityLimit + 1),
           inspectAgents(opts.agentHome, opts.agentEnv),
@@ -276,6 +276,7 @@ export async function startUiServer(opts: {
           home: opts.store.rootDir,
           activeCharLimit: MAX_TABLET_ACTIVE_CHARS,
           tablets,
+          unreadable,
           stats,
           activity: activity.slice(0, activityLimit),
           moreActivity: activity.length > activityLimit,

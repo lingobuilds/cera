@@ -111,6 +111,8 @@ export interface SearchHit {
 export interface SearchResult {
   query: string;
   hits: SearchHit[];
+  /** Tablets left out because their files are damaged. */
+  unreadable: { id: string; error: string }[];
   hasMore: boolean;
   wire: string;
   tokensSent: number;

@@ -2,22 +2,26 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { CeraStore } from "../core/store.js";
-import { entryPreview, renderTabletWire } from "../core/format.js";
+import { entryPreview, renderTabletWire, sameAgent } from "../core/format.js";
+
+// Sent once per session. Reaches clients that have no managed rule file, so keep it short.
+const INSTRUCTIONS =
+  "Shared project memory. Start with cera_map(agent,tablet). After key decisions or milestones, and before stopping, cera_save one concise line.";
 
 /**
  * Ultra-lightweight MCP server (4 compact tools).
  */
 export function createCeraMcpServer(store = new CeraStore(), lite = false, identity?: string): McpServer {
-  const server = new McpServer({
-    name: "cera",
-    version: "0.1.2",
-  });
+  const server = new McpServer(
+    { name: "cera", version: "0.1.2" },
+    { instructions: lite ? `${INSTRUCTIONS} First call cera_map(full:true) to enable cera_save.` : INSTRUCTIONS }
+  );
 
   function caller(value?: string) {
     const name = value?.trim().toLowerCase();
     const bound = identity?.trim().toLowerCase();
     if (name === "console" || bound === "console") throw new Error("Reserved console identity.");
-    if (bound && name && bound !== name) throw new Error("This MCP session belongs to " + bound);
+    if (bound && name && !sameAgent(name, bound)) throw new Error("This MCP session belongs to " + bound);
     return bound || name;
   }
 
@@ -116,6 +120,8 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false, ident
       const meta = metaParts.length ? " (" + metaParts.join(", ") + ")" : "";
       const refs = res.batch ? res.batch.map(e => e.id).join(" ") : `${res.tablet.id}#${res.entry.id}`;
       const lines = [`SAVED ${res.tablet.id} rev:${res.tablet.rev}${meta} ${refs}`];
+      if (res.olderId) lines.push(`OLDER TABLET ${res.olderId} may hold earlier notes under this name.`);
+      if (res.unresolvedIds) lines.push("NOT RESOLVED (not active here): " + res.unresolvedIds.join(", "));
       if (res.concurrentUpdates.length > 0) {
         lines.push("CONCURRENT UPDATES FROM OTHER AGENTS:");
         for (const u of res.concurrentUpdates) {

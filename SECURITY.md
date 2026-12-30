@@ -12,6 +12,8 @@ Cera stores all memory tablets, archives, activity logs, and optional embedding 
 - Atomic writes and archive appends sync file contents. Directory sync is skipped on Windows. Keep separate backups for device failure.
 - Linked MCP sessions use a configured identity. Unbound clients self-report. Processes sharing a Cera home can access the same files. Use separate accounts and homes for different trust levels.
 
+- `cera sync` uses your own SSH setup and opens no port. Everything the other device sends is validated before it is stored, but a synced device can change or delete your memory, so sync only with devices you trust. `sync/backups` holds plaintext copies from the last three changes, including notes deleted later.
+
 ## Reporting a vulnerability
 
 Please do **not** open a public GitHub issue for security vulnerabilities.
