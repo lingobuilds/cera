@@ -200,7 +200,7 @@ test("real MCP stdio server exposes 4 ultra-light tools and handles Claude -> Co
     args: [DIST_CLI, "mcp"],
     env: { ...process.env, CERA_HOME: dir },
   });
-  const client = new Client({ name: "cera-test-client", version: "0.1.3" });
+  const client = new Client({ name: "cera-test-client", version: "0.1.4" });
 
   try {
     await client.connect(transport);
@@ -731,7 +731,7 @@ test("cera_map(q) searches active, sealed and archived entries (with Turkish dia
     args: [DIST_CLI, "mcp"],
     env: { ...process.env, CERA_HOME: dir },
   });
-  const client = new Client({ name: "cera-2ndbrain-test", version: "0.1.3" });
+  const client = new Client({ name: "cera-2ndbrain-test", version: "0.1.4" });
   try {
     await client.connect(transport);
     const { tools } = await client.listTools();

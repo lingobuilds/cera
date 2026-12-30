@@ -13,7 +13,7 @@ const INSTRUCTIONS =
  */
 export function createCeraMcpServer(store = new CeraStore(), lite = false, identity?: string): McpServer {
   const server = new McpServer(
-    { name: "cera", version: "0.1.3" },
+    { name: "cera", version: "0.1.4" },
     { instructions: lite ? `${INSTRUCTIONS} First call cera_map(full:true) to enable cera_save.` : INSTRUCTIONS }
   );
 

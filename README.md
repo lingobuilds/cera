@@ -59,10 +59,10 @@ Back up the key separately. Losing it makes the encrypted data inaccessible. Set
 ## Quick Start (1-time setup)
 
 ```bash
-# Download the prebuilt v0.1.3 release tarball and install globally
+# Download the prebuilt v0.1.4 release tarball and install globally
 # (On Windows PowerShell 5.1, use `curl.exe -fLO ...`)
-curl -fLO https://github.com/lingobuilds/cera/releases/download/v0.1.3/cera-memory-0.1.3.tgz
-npm install -g ./cera-memory-0.1.3.tgz
+curl -fLO https://github.com/lingobuilds/cera/releases/download/v0.1.4/cera-memory-0.1.4.tgz
+npm install -g ./cera-memory-0.1.4.tgz
 
 # 1. Auto-detect and link all installed AI agents (offers to open the console)
 cera init
@@ -88,7 +88,7 @@ Linked clients launch `cera mcp` over stdio. A separate background service is op
 - **Search** · Global search combines keywords with a limited local Turkish/English synonym list. Synonyms match whole words. Add `q` to a tablet request or use `cera map --tablet checkout --q payment` for broader developer concepts and two results per page. Record IDs and explicit links stay exact.
 - **Lite** · `cera mcp --lite` or `cera init --agents cursor --lite --no-open` starts with just `cera_map`. Call it with `full: true` and refresh the tool list for the other three tools. Use the default four-tool mode for clients with static lists or frequent writes. Re-linking updates configuration and managed instructions. Existing installations keep their settings until explicitly changed.
 - **Warm map** · `cera_map` returns up to 960 characters per index page, prioritizing recent profile preferences and alternating addressed tasks with project summaries. Cold projects and sealed tablets stay off the default index. Repeat the same call with `page: 2` when it says `MORE: page=2`. CLI users can pass `--page 2`. Pages reflect current data and may shift after writes.
-- **One tablet** · `cera_open` budgets 1,600 characters for the summary and active note previews. Notes retain the full trimmed text, up to 65,536 characters each. Previews show up to 220 characters per note. Use `cera_map(q="tablet#id")` for the complete record. Headers, a task preview and the optional 15 archived notes add to the response. To see all open tasks for a tablet, pass just its ID to `cera_handoff` or run `cera handoff <tablet>`.
+- **One tablet** · `cera_open` budgets 1,600 characters for the summary and active note previews. New notes accept up to 65,536 UTF-16 code units after trimming. Split longer notes before saving. Existing longer notes remain readable. Previews show up to 220 characters per note. Use `cera_map(q="tablet#id")` for the complete record. Headers, a task preview and the optional 15 archived notes add to the response. To see all open tasks for a tablet, pass just its ID to `cera_handoff` or run `cera handoff <tablet>`.
 - **Overflow** · Older facts move to `~/.cera/archive/<tablet>.jsonl` first. Next steps take priority over older decisions, but even next steps can overflow. Use a handoff for work that must stay in the recipient's queue.
 - **Source lookup** · Save a note mentioning `[[checkout]]` and search for `[[checkout]]` to find explicit references across projects. A save returns a reference such as `api#0123456789ab`. Use that exact string in the console search, `cera map --q` or `cera_map(q)` to retrieve the stored record even after archival. Search results also support paging.
 
@@ -130,6 +130,8 @@ Linked clients launch `cera mcp` over stdio. A separate background service is op
 - **Antigravity** (`~/.gemini/config/mcp_config.json` + `~/.gemini/GEMINI.md`)
 - **Gemini CLI** (`~/.gemini/settings.json` + `~/.gemini/GEMINI.md`)
 - **Windsurf** (`~/.codeium/windsurf/mcp_config.json`)
+
+For note text beginning with a command option, use a separator, for example `cera save demo -- --verbose enables extra output`. The CLI rejects unknown flags and invalid page numbers before writing.
 
 Plus standard stdio MCP & CLI (`cera map`, `cera open`, `cera save`, `cera handoff`) for any other tool.
 
