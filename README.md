@@ -59,10 +59,10 @@ Back up the key separately. Losing it makes the encrypted data inaccessible. Set
 ## Quick Start (1-time setup)
 
 ```bash
-# Download the prebuilt v0.1.2 release tarball and install globally
+# Download the prebuilt v0.1.3 release tarball and install globally
 # (On Windows PowerShell 5.1, use `curl.exe -fLO ...`)
-curl -fLO https://github.com/lingobuilds/cera/releases/download/v0.1.2/cera-memory-0.1.2.tgz
-npm install -g ./cera-memory-0.1.2.tgz
+curl -fLO https://github.com/lingobuilds/cera/releases/download/v0.1.3/cera-memory-0.1.3.tgz
+npm install -g ./cera-memory-0.1.3.tgz
 
 # 1. Auto-detect and link all installed AI agents (offers to open the console)
 cera init
