@@ -1,4 +1,4 @@
-import { indexedSearch } from "./search-index.js";
+import { BlockCache, indexedSearch } from "./search-index.js";
 import { Vault } from "./vault.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -187,6 +187,7 @@ export class CeraStore {
   }
 
   private readonly archiveCounts = new ArchiveCounts();
+  private readonly blockCache = new BlockCache();
 
   private withTabletLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
     return withFileLock(this.lockPath(`tablet-${slug}`), async () => {
@@ -488,7 +489,7 @@ export class CeraStore {
           async count => {
             const tablet = await this.readTablet(id, !scope);
             return tablet ? this.toView(tablet, count) : null;
-          }
+          }, this.blockCache
         ));
         if (!item) continue;
         tablets.push(item.stats);
@@ -1186,6 +1187,7 @@ export class CeraStore {
       return found;
     };
     const remove = async () => {
+      this.blockCache.drop(archive);
       const exists = opts.damaged ? await fs.stat(file).catch(() => null) : await this.readTablet(slug);
       // An earlier deletion may have stopped halfway.
       if (!exists) return clean();

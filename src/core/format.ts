@@ -83,19 +83,13 @@ export function clampText(text: string, maxChars: number): string {
 /**
  * Normalizes text for fast diacritic-insensitive local search (Turkish + Latin + code tokens).
  */
+const FOLDED: Record<string, string> = { ı: "i", ş: "s", ğ: "g", ü: "u", ö: "o", ç: "c" };
+
 export function normalizeForSearch(text: string): string {
-  return String(text || "")
-    .replace(/İ/g, "i")
-    .replace(/I/g, "i")
-    .replace(/ı/g, "i")
-    .replace(/[Şş]/g, "s")
-    .replace(/[Ğğ]/g, "g")
-    .replace(/[Üü]/g, "u")
-    .replace(/[Öö]/g, "o")
-    .replace(/[Çç]/g, "c")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
+  const lower = String(text || "").toLowerCase();
+  if (!/[^\x00-\x7f]/.test(lower)) return lower;
+  const folded = lower.replace(/[ışğüöç]/g, letter => FOLDED[letter]);
+  return /[^\x00-\x7f]/.test(folded) ? folded.normalize("NFD").replace(/[\u0300-\u036f]/g, "") : folded;
 }
 
 export function renderSearchWire(query: string, hits: SearchHit[]): string {
