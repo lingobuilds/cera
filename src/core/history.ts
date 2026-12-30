@@ -14,6 +14,7 @@ function verifyRow<T>(row: T): T {
     const digest = row.rowDigest;
     Reflect.deleteProperty(row, "rowDigest");
     if (digest !== contentDigest(JSON.stringify(row))) throw new Error("Archive row integrity check failed.");
+    Reflect.deleteProperty(row, "noteDigest"); // The row digest covers it.
   }
   if (row && typeof row === "object" && "noteDigest" in row) {
     if (row.noteDigest !== noteDigest([row as unknown as TabletEntry])) {
@@ -98,6 +99,26 @@ export async function recoverOverflow(file: string, currentRev: () => Promise<nu
   await fs.unlink(pending);
 }
 
+// Caller holds the metrics lock. Events and counts stay, text quoted from the tablet goes.
+export async function redactActivity(file: string, tablet: string, detail: string, vault: Vault): Promise<void> {
+  const raw = await fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  });
+  const lines = raw.split("\n");
+  const kept = lines.flatMap(line => {
+    if (!line.trim() || (!vault.encrypted && !line.includes(JSON.stringify(tablet)))) return [line];
+    try {
+      const event = JSON.parse(vault.decode(rowLabel(file), line.trim()));
+      return [event?.tablet === tablet ? vault.encode(rowLabel(file), JSON.stringify({ ...event, detail })) : line];
+    } catch {
+      // A torn plaintext row can still hold the text. A damaged encrypted one cannot be read by anyone.
+      return vault.encrypted ? [line] : [];
+    }
+  });
+  if (kept.length !== lines.length || kept.some((line, i) => line !== lines[i])) await writeFileAtomic(file, kept.join("\n"));
+}
+
 // Decode complete lines only. A chunk boundary can split a UTF-8 character.
 export async function readTail<T>(file: string, limit: number, vault?: Vault): Promise<T[]> {
   if (limit <= 0) return [];
@@ -123,7 +144,9 @@ export async function readTail<T>(file: string, limit: number, vault?: Vault): P
         if (line) {
           const decoded = vault ? vault.decode(rowLabel(file), line) : line;
           try {
-            result.push(JSON.parse(decoded) as T);
+            const row = JSON.parse(decoded);
+            if (!row || typeof row !== "object") throw new Error("Not a record");
+            result.push(row as T);
           } catch {
             console.warn("Skipped invalid JSON record in " + file + " at byte " + (start + newline + 1));
           }
@@ -144,7 +167,10 @@ export function decodeArchiveRow<T>(file: string, line: string, strict = false, 
   if (!trimmed) return;
   const decoded = vault ? vault.decode(rowLabel(file), trimmed) : trimmed;
   let row: T;
-  try { row = JSON.parse(decoded); }
+  try {
+    row = JSON.parse(decoded);
+    if (!row || typeof row !== "object") throw new Error("Not a record");
+  }
   catch {
     const message = "Invalid JSON record in " + file;
     if (strict) throw new Error(message);

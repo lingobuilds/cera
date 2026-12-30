@@ -591,6 +591,8 @@ body[data-view="ledger"] .stage-track { --slide-index: 2; }
 .ab-state.verified, .ab-state.linked { color: var(--jade-bright); }
 .ab-state.detected { color: var(--honey-bright); }
 
+.damaged-notice { max-width: 640px; margin: 0 auto 12px; color: #ff9b86; font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+
 .ab-btns { display: flex; align-items: center; gap: 6px; }
 .ab-primary {
   height: 34px;

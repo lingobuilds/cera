@@ -1,3 +1,5 @@
+import { sameRoot } from "./match.js";
+
 // Normalized local synonyms are shared by global and focused searches.
 // Use whole words so "donusum" does not accidentally match "donus".
 const synonyms = [
@@ -55,14 +57,15 @@ function matches(words: string[], group: string[]): boolean {
 
 export function relatedTerms(terms: string[], focused: boolean) {
   const related = focused ? groups.filter(group => matches(terms, group)) : [];
-  const alternatives = synonyms.filter(group => group.some(word => terms.includes(word)))
-    .map(group => group.filter(word => !terms.includes(word)));
+  const has = (words: string[], word: string) => words.some(w => sameRoot(w, word));
+  const alternatives = synonyms.filter(group => group.some(word => has(terms, word)))
+    .map(group => group.filter(word => !has(terms, word)));
   if (!related.length && !alternatives.length) return undefined;
   return {
     roots: [...related.flat(), ...alternatives.flat()],
     score: (words: string[]) => Math.max(
       related.filter(group => matches(words, group)).length,
-      alternatives.filter(group => group.some(word => words.includes(word))).length
+      alternatives.filter(group => group.some(word => has(words, word))).length
     ),
   };
 }
