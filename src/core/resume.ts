@@ -8,7 +8,12 @@ export interface ResumeState {
 
 export function recentProfile(profile: TabletView | null): string {
   if (!profile || profile.sealed) return "";
-  return clampText(profile.entries.slice(-4).reverse().map(e => e.text).join(" · "), 180);
+  const latest = profile.entries.slice(-4).reverse().map(e => clampText(e.text, Infinity));
+  const line = clampText(latest.join(" · "), 180);
+  // Count a cut preference as left out, so the reader knows the line is not the full text.
+  const whole = latest.filter((_, i) => line.startsWith(latest.slice(0, i + 1).join(" · "))).length;
+  const hidden = profile.entries.length - whole;
+  return line + (hidden ? ` (+${hidden} more: cera_map(q:"profile"))` : "");
 }
 
 function taskLine(h: Handoff) {

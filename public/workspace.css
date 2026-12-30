@@ -595,6 +595,8 @@ body[data-view="ledger"] .stage-track { --slide-index: 2; }
 .ab-id > div { min-width: 0; }
 .ab-error { max-width: 420px; margin-top: 4px; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 
+.damaged-notice { max-width: 640px; margin: 0 auto 12px; color: #ff9b86; font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+
 .ab-btns { display: flex; align-items: center; gap: 6px; }
 .ab-primary {
   height: 34px;

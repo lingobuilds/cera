@@ -56,6 +56,20 @@ Back up the key separately. Losing it makes the encrypted data inaccessible. Set
 - Non-ASCII names get a readable prefix and stable suffix. Use the returned ID for links. Older IDs remain accessible by their exact stored name. Review earlier collisions manually before separating mixed notes.
 - Activity rotates at 4 MiB with one previous file. Lifetime metrics keep existing agents and group additional names after 256 under `(other)`. Cera indexes keywords, links and note references in \`.search\`. The first search reads the archive. Later searches check file metadata and inspect matching blocks of up to 32 notes. An archive change rebuilds its index. Common terms may match every block. Semantic ranking still examines all candidate notes. Encrypted homes also encrypt their indexes.
 
+## Sync two devices
+
+Run `cera sync <ssh-host>` to merge the memory of this device with another one, for example a laptop and a server. Cera must be installed on both, and `ssh <ssh-host>` must work. Nothing else runs in between, and both devices keep working offline. Sync runs only when you start it.
+
+- Notes from both sides are kept. A note that one device resolved or archived becomes archived on the other.
+- A task finished on one device is finished on both. If two agents claimed the same task, the first claim stays and the report says so.
+- When both devices changed a title or summary, the newer one wins. Slots stay per device.
+- A tablet deleted on one device is deleted on the other, unless it changed there since the last sync. The first sync never deletes. Deleting more than half of a home needs `--allow-deletes`.
+- `cera sync <ssh-host> --dry-run` lists the changes without making them.
+- Before a sync changes a home, it backs that home up to `sync/backups` and keeps the last three. These backups can contain notes you deleted later.
+- If the server cannot find `cera`, pass its full path with `--remote-cera`.
+
+Encrypted homes are not supported yet. A damaged tablet stops the sync on both sides.
+
 ## Quick Start (1-time setup)
 
 ```bash
