@@ -1,9 +1,14 @@
-import type { Vault } from "./vault.js";
+import { isUtf8 } from "node:buffer";
+import { readUtf8, type Vault } from "./vault.js";
 import path from "node:path";
 import fs from "node:fs/promises";
 import type { TabletEntry } from "./types.js";
 import { syncParent, writeFileAtomic } from "./lock.js";
 import { contentDigest, noteDigest } from "./format.js";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
 
 function rowLabel(file: string) {
   return "row/" + path.basename(file).replace(/\.previous$/, "");
@@ -67,17 +72,21 @@ export async function persistOverflow(
 
 export async function recoverOverflow(file: string, currentRev: () => Promise<number | undefined>): Promise<void> {
   const pending = file + ".pending";
-  const raw = await fs.readFile(pending, "utf8").catch((error: NodeJS.ErrnoException) => {
+  const raw = await readUtf8(pending).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return null;
   });
   if (raw === null) return;
-  const { size, data, targetRev, revisions = 1 } = JSON.parse(raw);
-  const rev = (await currentRev()) ?? 0;
   const conflict = new Error(`Cannot safely recover archive ${file}. Files left unchanged.`);
-  if (!Number.isSafeInteger(size) || size < 0 || typeof data !== "string" ||
-      !Number.isSafeInteger(revisions) || revisions < 1 || revisions > 128 ||
-      !Number.isSafeInteger(targetRev) || (rev !== targetRev && rev !== targetRev - revisions)) throw conflict;
+  let journal: unknown;
+  try { journal = JSON.parse(raw); } catch { throw conflict; }
+  if (!isRecord(journal)) throw conflict;
+  const { size, data, targetRev, revisions = 1 } = journal;
+  const count = (value: unknown, min: number): value is number => Number.isSafeInteger(value) && (value as number) >= min;
+  if (!count(size, 0) || typeof data !== "string" || !data ||
+      !count(revisions, 1) || revisions > 128 || !count(targetRev, revisions)) throw conflict;
+  const rev = (await currentRev()) ?? 0;
+  if (rev !== targetRev && rev !== targetRev - revisions) throw conflict;
 
   const handle = await fs.open(file, "r+");
   try {
@@ -119,7 +128,8 @@ export async function redactActivity(file: string, tablet: string, detail: strin
 }
 
 // Decode complete lines only. A chunk boundary can split a UTF-8 character.
-export async function readTail<T>(file: string, limit: number, vault?: Vault): Promise<T[]> {
+// `accept` marks a log rather than an archive: unusable rows are skipped and do not count towards the limit.
+export async function readTail<T>(file: string, limit: number, vault?: Vault, accept?: (row: T) => boolean): Promise<T[]> {
   if (limit <= 0) return [];
   const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -141,11 +151,12 @@ export async function readTail<T>(file: string, limit: number, vault?: Vault): P
         if (newline < 0 && start > 0) break;
         const line = data.toString("utf8", newline + 1, right).trim();
         if (line) {
-          const decoded = vault ? vault.decode(rowLabel(file), line) : line;
+          const decode = () => vault ? vault.decode(rowLabel(file), line) : line;
+          const decoded = accept ? undefined : decode(); // A damaged archive row must stop the read.
           try {
-            const row = JSON.parse(decoded);
-            if (!row || typeof row !== "object") throw new Error("Not a record");
-            result.push(row as T);
+            const row: unknown = JSON.parse(decoded ?? decode());
+            if (!isRecord(row)) throw new Error("Not a record");
+            if (!accept || accept(row as T)) result.push(row as T);
           } catch {
             console.warn("Skipped invalid JSON record in " + file + " at byte " + (start + newline + 1));
           }
@@ -168,7 +179,7 @@ export function decodeArchiveRow<T>(file: string, line: string, strict = false, 
   let row: T;
   try {
     row = JSON.parse(decoded);
-    if (!row || typeof row !== "object") throw new Error("Not a record");
+    if (!isRecord(row)) throw new Error("Not a record");
   }
   catch {
     const message = "Invalid JSON record in " + file;
@@ -180,19 +191,17 @@ export function decodeArchiveRow<T>(file: string, line: string, strict = false, 
 }
 
 export async function readAllArchive<T>(file: string, strict = false, vault?: Vault): Promise<T[]> {
-  const handle = await fs.open(file, "r").catch((error: NodeJS.ErrnoException) => {
+  const bytes = await fs.readFile(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return null;
   });
-  if (!handle) return [];
+  if (!bytes) return [];
+  // Decoded text cannot tell damaged bytes from a literal U+FFFD.
+  if (strict && !isUtf8(bytes)) throw new Error("Invalid UTF-8 in " + file);
   const rows: T[] = [];
-  try {
-    for await (const line of handle.readLines()) {
-      const row = decodeArchiveRow<T>(file, line, strict, vault);
-      if (row !== undefined) rows.push(row);
-    }
-  } finally {
-    await handle.close();
+  for (const line of bytes.toString("utf8").split("\n")) {
+    const row = decodeArchiveRow<T>(file, line, strict, vault);
+    if (row !== undefined) rows.push(row);
   }
   return rows;
 }
@@ -212,7 +221,9 @@ export class ArchiveCounts {
         for await (const line of handle.readLines()) {
           if (!line.trim()) continue;
           try {
-            JSON.parse(line);
+            const row: unknown = JSON.parse(line);
+            // Encrypted rows are JSON strings.
+            if (!isRecord(row) && !(typeof row === "string" && row.startsWith("cera:v1:"))) throw new Error("Not a record");
             count++;
           } catch {
             console.warn("Skipped invalid JSON record in " + file);

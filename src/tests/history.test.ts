@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { recoverOverflow } from "../core/history.js";
 import { CeraStore } from "../core/store.js";
 
 test("invalid IDs never address general and long IDs round-trip through the filename", async t => {
@@ -347,4 +348,66 @@ test("a restarted keyword search reads only candidate blocks and rebuilds a brok
   assert.equal((await reader.searchMemory("zqxneedle")).hits[0].text, text[44]);
   await writer.deleteTablet("demo");
   await assert.rejects(fs.access(index), /ENOENT/);
+});
+
+test("backup and restore distinguish damaged archive bytes from a literal replacement character", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-backup-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new CeraStore(path.join(dir, "home"));
+  const { entry } = await store.saveEntry({ tablet: "db", text: "Old" });
+  await store.saveEntry({ tablet: "db", text: "Current", resolveIds: [entry.id] });
+  const archive = path.join("archive", "db.jsonl");
+  const legacy = JSON.stringify({ ...entry, text: "Old \ufffd" });
+  await fs.writeFile(path.join(store.rootDir, archive), legacy);
+  const backup = path.join(dir, "backup");
+  await store.backup(backup);
+
+  // Both inputs decode to the same string under permissive UTF-8 decoding.
+  const damaged = Buffer.from(legacy.replace("\ufffd", "!"));
+  damaged[damaged.indexOf("!")] = 0xff;
+  await fs.writeFile(path.join(backup, archive), damaged);
+  await assert.rejects(new CeraStore(backup).backup(path.join(dir, "restore"), true), /invalid UTF-8/i);
+  await fs.writeFile(path.join(store.rootDir, archive), damaged);
+  await assert.rejects(store.backup(path.join(dir, "second")), /invalid UTF-8/i);
+});
+
+test("save refuses invalid UTF-8 in a legacy Markdown tablet", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-legacy-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = new CeraStore(dir);
+  await store.saveEntry({ tablet: "demo", text: "Çağrı" });
+  const file = path.join(store.tabletsDir, "demo.md");
+  const raw = await fs.readFile(file, "utf8");
+  const legacy = Buffer.from(raw.replace(/^  "(?:file|note)Digest": "[^"]+",\n/gm, ""));
+  await fs.writeFile(file, legacy);
+  assert.equal((await store.getTablet("demo"))?.entries[0].text, "Çağrı");
+  legacy[legacy.lastIndexOf("Çağrı")] = 0xff;
+  await fs.writeFile(file, legacy);
+  await assert.rejects(store.saveEntry({ tablet: "demo", text: "next" }), /Invalid UTF-8.*demo\.md/);
+  assert.deepEqual(await fs.readFile(file), legacy);
+});
+
+test("overflow recovery preserves the archive and journal on invalid UTF-8 in pending data", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-pending-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "demo.jsonl");
+  const prefix = '{"text":"keep"}\n';
+  const data = '{"text":"café"}\n';
+  const journal = Buffer.from(JSON.stringify({ size: prefix.length, data, targetRev: 2 }));
+  const damaged = Buffer.from(journal);
+  damaged[damaged.indexOf("é")] = 0xff;
+  const partial = prefix + '{"text":"caf';
+  await fs.writeFile(file, partial);
+  await fs.writeFile(file + ".pending", damaged);
+
+  await assert.rejects(recoverOverflow(file, async () => 1), /Invalid UTF-8/);
+  assert.equal(await fs.readFile(file, "utf8"), partial);
+  assert.deepEqual(await fs.readFile(file + ".pending"), damaged);
+
+  // A valid journal can still roll back a write interrupted mid-character.
+  await fs.writeFile(file + ".pending", journal);
+  await fs.appendFile(file, Buffer.from("é").subarray(0, 1));
+  await recoverOverflow(file, async () => 1);
+  assert.equal(await fs.readFile(file, "utf8"), prefix);
+  await assert.rejects(fs.access(file + ".pending"), { code: "ENOENT" });
 });

@@ -125,8 +125,8 @@ async function outlivedGrace(file: string): Promise<boolean> {
 }
 
 async function isAbandoned(file: string, token: string, watchedMs: number): Promise<boolean> {
-  // A partial token may still be being written, so it also needs the grace period.
-  if (!TOKEN_RE.test(token) && !await outlivedGrace(file)) return false;
+  // A partial token may still be being written. After the grace period no live writer owns it.
+  if (!TOKEN_RE.test(token)) return outlivedGrace(file);
   return ownerIsDead(token, watchedMs);
 }
 

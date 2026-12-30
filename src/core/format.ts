@@ -117,7 +117,7 @@ export function renderSearchWire(query: string, hits: SearchHit[]): string {
     if (h.source === "archive") {
       tagParts.push("archive");
       if (h.kind) tagParts.push(h.kind);
-      if (h.at) tagParts.push(h.at.slice(0, 10));
+      if (h.at) tagParts.push(String(h.at).slice(0, 10));
     } else if (h.source === "entry") {
       if (h.kind) tagParts.push(h.kind);
     } else {
@@ -300,8 +300,17 @@ export function parseTabletMarkdown(raw: string, fallbackId: string): Tablet {
     lastTouchedAt: typeof meta.lastTouchedAt === "string" ? meta.lastTouchedAt : now,
     touchCount: typeof meta.touchCount === "number" ? meta.touchCount : 1,
     activeAgent:
-      meta.activeAgent && typeof meta.activeAgent === "object"
-        ? (meta.activeAgent as Tablet["activeAgent"])
+      meta.activeAgent &&
+      typeof meta.activeAgent === "object" &&
+      !Array.isArray(meta.activeAgent) &&
+      typeof (meta.activeAgent as Record<string, unknown>).agent === "string" &&
+      typeof (meta.activeAgent as Record<string, unknown>).note === "string" &&
+      typeof (meta.activeAgent as Record<string, unknown>).at === "string"
+        ? {
+            agent: (meta.activeAgent as Record<string, string>).agent,
+            note: (meta.activeAgent as Record<string, string>).note,
+            at: (meta.activeAgent as Record<string, string>).at,
+          }
         : null,
     entries,
     handoffs,
@@ -370,7 +379,7 @@ export function renderMapWire(
     const slot = t.slot ? `S${t.slot}` : "--";
     const active = t.activeAgent && Date.now() - Date.parse(t.activeAgent.at) < 3_600_000
       ? ` | active:${t.activeAgent.agent}` : "";
-    const summary = t.summary || t.entries.at(-1)?.text || "empty";
+    const summary = clampText(t.summary || t.entries.at(-1)?.text || "empty", MAX_SUMMARY_CHARS);
     return `- ${t.id} [${slot} ${t.heat}° r${t.rev}] ${summary}${active}`;
   });
   const header = `MAP (${projects.length} ${opts.includeCold ? "total" : "warm"}${coldCount ? `, ${coldCount} cold/0-tok` : ""}):`;
@@ -455,7 +464,8 @@ export function renderTabletWire(
   if (opts.archiveTail && opts.archiveTail.length > 0) {
     lines.push(`ARCHIVE (${opts.archiveTail.length} older shown):`);
     for (const a of opts.archiveTail) {
-      lines.push(`~ [${a.id}|${a.kind}|${a.agent}|${a.at.slice(0, 10)}] ${entryPreview(a.text)}`);
+      if (typeof a.text !== "string") continue;
+      lines.push(`~ [${a.id}|${a.kind}|${a.agent}|${String(a.at ?? "").slice(0, 10)}] ${entryPreview(a.text)}`);
     }
   } else if (tablet.archivedCount > 0) {
     lines.push(`ARCHIVE: ${tablet.archivedCount} cooled entries (pass archive:true to inspect)`);

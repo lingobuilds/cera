@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import fs from "node:fs/promises";
@@ -7,13 +8,20 @@ import { writeFileAtomic } from "./lock.js";
 const marker = "cera-vault.json";
 const prefix = "cera:v1:";
 
+/** Decoding damaged bytes would replace them for good on the next write. */
+export async function readUtf8(file: string): Promise<string> {
+  const bytes = await fs.readFile(file);
+  if (!isUtf8(bytes)) throw new Error("Invalid UTF-8 in " + file);
+  return bytes.toString("utf8");
+}
+
 function holdsCiphertext(home: string): boolean {
   const start = '"' + prefix;
   const names = (dir: string) => {
-    try { return readdirSync(path.join(home, dir)).filter(name => /\.(?:md|jsonl)$/.test(name)).map(name => path.join(dir, name)); }
+    try { return readdirSync(path.join(home, dir)).filter(name => /\.(?:md|jsonl|idx)$/.test(name)).map(name => path.join(dir, name)); }
     catch { return []; }
   };
-  return ["stats.json", "activity.jsonl", ...names("tablets"), ...names("archive")].some(name => {
+  return ["stats.json", "activity.jsonl", "activity.jsonl.previous", ...names("tablets"), ...names("archive"), ...names(".search")].some(name => {
     let fd: number | undefined;
     try {
       fd = openSync(path.join(home, name), "r");
@@ -98,7 +106,7 @@ export class Vault {
   }
 
   async read(file: string) {
-    return this.decode(path.basename(file), await fs.readFile(file, "utf8"));
+    return this.decode(path.basename(file), await readUtf8(file));
   }
 
   async write(file: string, data: string) {
