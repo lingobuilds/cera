@@ -1,4 +1,5 @@
 import { parseTOML, getStaticTOMLValue, type AST } from "toml-eslint-parser";
+import { isUtf8 } from "node:buffer";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
@@ -123,7 +124,7 @@ export function getAgentTargets(home = os.homedir(), env = process.env): AgentTa
       label: "Antigravity",
       detectPaths: [agyLegacyDir, agyModernConfig],
       configPath: useModernAgy ? agyModernConfig : agyLegacyConfig,
-      legacyConfigPaths: useModernAgy ? [agyLegacyConfig] : undefined,
+      legacyConfigPaths: [useModernAgy ? agyLegacyConfig : agyModernConfig],
       configKind: "json-mcpServers",
       rulePath: path.join(home, ".gemini", "GEMINI.md"),
       ruleKind: "markdown-block",
@@ -180,21 +181,26 @@ async function readConfig(target: AgentTarget, file = target.configPath): Promis
   try {
     raw = await readOptional(file);
   } catch (error) {
+    if (error instanceof BrokenLinkError) throw error;
+    if (error instanceof InvalidEncodingError) throw fail("Invalid UTF-8");
     throw fail(`Read error ${(error as NodeJS.ErrnoException).code ?? ""}`.trim());
   }
   if (raw === undefined || raw.trim() === "") return { raw, linked: false, json: {} };
   if (target.configKind === "toml-codex") {
     let tables: AST.TOMLTable[];
     let entry: unknown;
+    let inlineCera = false;
     try {
-      tables = ceraTables(raw);
-      const servers = (getStaticTOMLValue(parseTOML(plainToml(raw))) as { mcp_servers?: unknown }).mcp_servers;
+      const ast = parseTOML(plainToml(raw));
+      tables = ceraTablesFromAst(ast);
+      inlineCera = hasInlineCera(ast);
+      const servers = (getStaticTOMLValue(ast) as { mcp_servers?: unknown }).mcp_servers;
       entry = isObject(servers) ? servers.cera : undefined;
     } catch (error) {
       throw fail(`Invalid TOML (${(error as Error).message})`);
     }
     // Dotted keys and inline tables are valid, but cannot be edited without touching the user's own entries.
-    if (entry !== undefined && !tables.length) throw fail("Unsupported inline cera entry");
+    if (inlineCera || (entry !== undefined && !tables.length)) throw fail("Unsupported inline cera entry");
     return { raw, linked: tables.some(t => t.resolvedKey.length === 2), json: {} };
   }
   let json: unknown;
@@ -208,6 +214,20 @@ async function readConfig(target: AgentTarget, file = target.configPath): Promis
   }
   const config = json as AgentConfig["json"];
   return { raw, linked: Boolean(config.mcpServers?.cera), json: config };
+}
+
+/** An agent can be linked in its current or its older config. */
+async function inspectTarget(target: AgentTarget): Promise<{ linked: boolean; configError?: string }> {
+  let linked = false;
+  let configError: string | undefined;
+  for (const file of [target.configPath, ...(target.legacyConfigPaths ?? [])]) {
+    try {
+      linked = (await readConfig(target, file)).linked || linked;
+    } catch (error) {
+      configError ??= (error as Error).message;
+    }
+  }
+  return { linked, configError };
 }
 
 export async function inspectAgents(
@@ -224,13 +244,7 @@ export async function inspectAgents(
         break;
       }
     }
-    let linked = false;
-    let configError: string | undefined;
-    try {
-      linked = (await readConfig(t)).linked;
-    } catch (error) {
-      configError = (error as Error).message;
-    }
+    const { linked, configError } = await inspectTarget(t);
     const backupExists = await exists(`${t.configPath}.cera.bak`);
     statuses.push({
       id: t.id,
@@ -252,9 +266,30 @@ function plainToml(raw: string): string {
   return raw.replace(/^\uFEFF/, " ");
 }
 
-function ceraTables(raw: string) {
-  return parseTOML(plainToml(raw)).body[0].body.filter((item): item is AST.TOMLTable =>
+function ceraTablesFromAst(ast: AST.TOMLProgram) {
+  return ast.body[0].body.filter((item): item is AST.TOMLTable =>
     item.type === "TOMLTable" && item.resolvedKey[0] === "mcp_servers" && item.resolvedKey[1] === "cera");
+}
+
+function hasInlineCera(ast: AST.TOMLProgram): boolean {
+  for (const item of ast.body[0].body) {
+    if (item.type === "TOMLKeyValue") {
+      const key = getStaticTOMLValue(item.key);
+      if (key[0] !== "mcp_servers") continue;
+      if (key[1] === "cera") return true;
+      if (key.length === 1) {
+        const val = getStaticTOMLValue(item.value);
+        if (isObject(val) && Object.hasOwn(val, "cera")) return true;
+      }
+    } else if (item.type === "TOMLTable" && item.resolvedKey.length === 1 && item.resolvedKey[0] === "mcp_servers") {
+      if (item.body.some(kv => getStaticTOMLValue(kv.key)[0] === "cera")) return true;
+    }
+  }
+  return false;
+}
+
+function ceraTables(raw: string) {
+  return ceraTablesFromAst(parseTOML(plainToml(raw)));
 }
 
 function editToml(raw: string, cmd?: { command: string; args: string[] }): string {
@@ -272,8 +307,14 @@ function editToml(raw: string, cmd?: { command: string; args: string[] }): strin
     }
   } else {
     // A remote entry becomes a local one. Codex rejects or misreads both together.
+    const remoteKeys = ["url", "bearer_token_env_var", "http_headers", "env_http_headers"];
+    for (const table of tables) {
+      if (table.resolvedKey.length > 2 && remoteKeys.includes(String(table.resolvedKey[2]))) {
+        edits.push({ range: table.range, text: "" });
+      }
+    }
     for (const field of root?.body ?? []) {
-      if (!["url", "bearer_token_env_var", "http_headers", "env_http_headers"].includes(String(getStaticTOMLValue(field.key)[0]))) continue;
+      if (!remoteKeys.includes(String(getStaticTOMLValue(field.key)[0]))) continue;
       const end = raw.indexOf("\n", field.range[1]);
       edits.push({ range: [field.range[0], end < 0 ? raw.length : end + 1], text: "" });
     }
@@ -332,11 +373,43 @@ async function backupUserFile(file: string, hasCera: boolean): Promise<void> {
   await fs.copyFile(file, backup, fs.constants.COPYFILE_EXCL);
 }
 
+class InvalidEncodingError extends Error {}
+
+async function readUserFile(file: string): Promise<string> {
+  const bytes = await fs.readFile(file);
+  if (!isUtf8(bytes)) throw new InvalidEncodingError(`Invalid UTF-8 in ${file}. File left unchanged.`);
+  return bytes.toString("utf8");
+}
+
+class BrokenLinkError extends Error {}
+
+/**
+ * A missing link target may still hold settings when it becomes available again.
+ * ENOENT can also come from a broken directory link higher in the path.
+ */
+async function checkBrokenLink(file: string): Promise<void> {
+  const orMissing = (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  };
+  for (let current = file; ; current = path.dirname(current)) {
+    const stat = await fs.lstat(current).catch(orMissing);
+    if (stat) {
+      if (!stat.isSymbolicLink() || (current !== file && await fs.stat(current).catch(orMissing))) return;
+      throw new BrokenLinkError(`${current} is a broken symbolic link. File left unchanged.`);
+    }
+    if (path.dirname(current) === current) return;
+  }
+}
+
 async function readOptional(file: string): Promise<string | undefined> {
   try {
-    return await fs.readFile(file, "utf8");
+    return await readUserFile(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      await checkBrokenLink(file);
+      return undefined;
+    }
     throw error;
   }
 }
@@ -347,8 +420,7 @@ async function resolveUserFile(file: string): Promise<string> {
     return await fs.realpath(file);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const isLink = await fs.lstat(file).then(s => s.isSymbolicLink(), () => false);
-    if (isLink) throw new Error(`${file} is a broken symbolic link. File left unchanged.`);
+    await checkBrokenLink(file);
     return file;
   }
 }
@@ -427,7 +499,7 @@ export async function linkAgent(
   if (rulePath) await resolveUserFile(rulePath);
   await changeUserFile(target.configPath, raw, config, linked);
   if (rulePath) {
-    const next = target.ruleKind === "cursor-mdc" && rule === undefined
+    const next = target.ruleKind === "cursor-mdc" && !rule
       ? CURSOR_MDC_BODY : upsertMarkdownRule(rule ?? "");
     await changeUserFile(rulePath, rule, next, Boolean(rule?.includes(RULE_START)));
   }
@@ -439,8 +511,26 @@ export async function unlinkAgent(
   target: AgentTarget,
   opts: { sharedTargets?: AgentTarget[] } = {}
 ): Promise<{ removed: boolean; configPath: string }> {
+  async function ruleStillNeeded(): Promise<boolean> {
+    for (const other of opts.sharedTargets ?? []) {
+      if (other.id === target.id || other.rulePath !== target.rulePath) continue;
+      // An unreadable config may still be linked.
+      const config = await inspectTarget(other);
+      if (config.linked || config.configError) return true;
+    }
+    return false;
+  }
+
+  // Check readability before changing configs. Recheck shared links and contents at removal.
+  if (target.rulePath && !(await ruleStillNeeded())) await readOptional(target.rulePath);
+
   let removed = false;
   const configPaths = [target.configPath, ...(target.legacyConfigPaths ?? [])];
+  // Validate both paths before unlinking either. Read again below because they may
+  // be symlinks to the same file or the agent may have saved changes meanwhile.
+  if (configPaths.length > 1) {
+    for (const cfgPath of configPaths) await readConfig(target, cfgPath);
+  }
   const errors: string[] = [];
   for (const cfgPath of configPaths) {
     try {
@@ -460,23 +550,17 @@ export async function unlinkAgent(
   // The agent may still be linked, so its rule stays too.
   if (errors.length) throw new Error(errors.join(" "));
 
-  let ruleStillNeeded = false;
-  if (target.rulePath && opts.sharedTargets) {
-    for (const other of opts.sharedTargets) {
-      if (other.id !== target.id && other.rulePath === target.rulePath) {
-        // An unreadable config may still be linked.
-        if (await readConfig(other).then(c => c.linked, () => true)) {
-          ruleStillNeeded = true;
-          break;
-        }
-      }
-    }
-  }
-
-  if (target.rulePath && !ruleStillNeeded && (await exists(target.rulePath))) {
-    const raw = await fs.readFile(target.rulePath, "utf8");
+  if (target.rulePath && !(await ruleStillNeeded()) && (await exists(target.rulePath))) {
+    const raw = await readUserFile(target.rulePath);
     if (target.ruleKind === "cursor-mdc" && raw === CURSOR_MDC_BODY) {
-      await fs.unlink(target.rulePath);
+      if ((await fs.lstat(target.rulePath)).isSymbolicLink()) {
+        await changeUserFile(target.rulePath, raw, "", true);
+      } else {
+        if (await readOptional(target.rulePath) !== raw) {
+          throw new Error(`${target.rulePath} was changed by another program. File left unchanged, try again.`);
+        }
+        await fs.unlink(target.rulePath);
+      }
     } else if (raw.includes(RULE_START)) {
       await changeUserFile(target.rulePath, raw, removeMarkdownRule(raw), true);
     }
@@ -487,15 +571,19 @@ export async function unlinkAgent(
 
 async function extractConfiguredMcpCommand(
   target: AgentTarget
-): Promise<{ command: string; args: string[] } | null> {
-  const { raw, linked, json } = await readConfig(target);
-  if (!linked) return null;
-  const servers = target.configKind === "toml-codex"
-    ? (getStaticTOMLValue(parseTOML(plainToml(raw!))) as { mcp_servers: Record<string, unknown> }).mcp_servers
-    : json.mcpServers!;
-  const entry = servers.cera as { command?: unknown; args?: unknown };
-  if (typeof entry.command !== "string" || !entry.command.trim()) return null;
-  return { command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [] };
+): Promise<{ linked: boolean; command: { command: string; args: string[] } | null }> {
+  const paths = [target.configPath, ...(target.legacyConfigPaths ?? [])];
+  for (const cfgPath of paths) {
+    const cfg = await readConfig(target, cfgPath);
+    if (!cfg.linked) continue;
+    const servers = target.configKind === "toml-codex"
+      ? (getStaticTOMLValue(parseTOML(plainToml(cfg.raw!))) as { mcp_servers: Record<string, unknown> }).mcp_servers
+      : cfg.json.mcpServers!;
+    const entry = servers.cera as { command?: unknown; args?: unknown };
+    if (typeof entry.command !== "string" || !entry.command.trim()) return { linked: true, command: null };
+    return { linked: true, command: { command: entry.command, args: Array.isArray(entry.args) ? entry.args.map(String) : [] } };
+  }
+  return { linked: false, command: null };
 }
 
 export async function verifyMcpConnection(opts: {
@@ -527,8 +615,9 @@ export async function verifyMcpConnection(opts: {
   let configError: string | undefined;
   if (target) {
     try {
-      linkedOnDisk = (await readConfig(target)).linked;
-      configured = await extractConfiguredMcpCommand(target);
+      const inspected = await extractConfiguredMcpCommand(target);
+      linkedOnDisk = inspected.linked;
+      configured = inspected.command;
     } catch (error) {
       configError = (error as Error).message;
     }
