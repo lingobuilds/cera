@@ -14,6 +14,7 @@ function verifyRow<T>(row: T): T {
     const digest = row.rowDigest;
     Reflect.deleteProperty(row, "rowDigest");
     if (digest !== contentDigest(JSON.stringify(row))) throw new Error("Archive row integrity check failed.");
+    Reflect.deleteProperty(row, "noteDigest"); // The row digest covers it.
   }
   if (row && typeof row === "object" && "noteDigest" in row) {
     if (row.noteDigest !== noteDigest([row as unknown as TabletEntry])) {

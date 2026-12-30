@@ -1,6 +1,6 @@
-import { indexedSearch } from "./search-index.js";
+import { BlockCache, indexedSearch, stamp } from "./search-index.js";
 import { Vault } from "./vault.js";
-import { mergeTablet, stateDigest, SyncBase, SyncTablet } from "./merge.js";
+import { baseOf, isSyncBase, mergeTablet, stateDigest, SyncBase, SyncTablet } from "./merge.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -190,6 +190,7 @@ export class CeraStore {
   }
 
   private readonly archiveCounts = new ArchiveCounts();
+  private readonly blockCache = new BlockCache();
 
   private withTabletLock<T>(slug: string, fn: () => Promise<T>): Promise<T> {
     return withFileLock(this.lockPath(`tablet-${slug}`), async () => {
@@ -482,7 +483,7 @@ export class CeraStore {
           async count => {
             const tablet = await this.readTablet(id, !scope);
             return tablet ? this.toView(tablet, count) : null;
-          }
+          }, this.blockCache
         ));
         if (!item) continue;
         tablets.push(item.stats);
@@ -1160,13 +1161,46 @@ export class CeraStore {
   }
 
   /** Every tablet with its whole archive. A damaged one stops the sync, so it never looks deleted. */
-  async syncSnapshot(): Promise<SyncTablet[]> {
+  async syncSnapshot(ids?: string[]): Promise<SyncTablet[]> {
     const result: SyncTablet[] = [];
+    const wanted = ids && new Set(ids);
     for await (const id of this.tabletIds()) {
+      if (wanted && !wanted.has(id)) continue;
       const item = await this.withTabletLock(id, () => this.readForSync(id));
       if (item) result.push(item);
     }
     return result;
+  }
+
+  /** The state of every tablet. Files that did not change since the last call are not read again. */
+  async syncDigests(): Promise<Map<string, SyncBase>> {
+    const file = path.join(this.rootDir, ".search", "sync.v1.json");
+    let cached: Record<string, [stamp: string, base: SyncBase]> = {};
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      if (contentDigest(raw.slice(65)) === raw.slice(0, 64)) cached = JSON.parse(raw.slice(65));
+    } catch { /* Missing or damaged cache. */ }
+    const next: typeof cached = Object.create(null);
+    const files = async (id: string) => (await Promise.all([stamp(this.tabletPath(id)), stamp(this.archivePath(id))])).join(" ");
+    let changed = false;
+    for await (const id of this.tabletIds()) {
+      const old = Object.hasOwn(cached, id) ? cached[id] : undefined;
+      if (Array.isArray(old) && isSyncBase(old[1]) && old[0] === await files(id)) {
+        next[id] = old;
+        continue;
+      }
+      changed = true;
+      await this.withTabletLock(id, async () => {
+        const seen = await files(id);
+        const item = await this.readForSync(id);
+        if (item) next[id] = [seen, baseOf(item)];
+      });
+    }
+    if (changed || Object.keys(next).length !== Object.keys(cached).length) {
+      const raw = JSON.stringify(next);
+      await writeFileAtomic(file, contentDigest(raw) + "\n" + raw, false).catch(() => {}); // Only costs time.
+    }
+    return new Map(Object.entries(next).map(([id, [, base]]) => [id, base]));
   }
 
   mergeForSync(a: SyncTablet | null, b: SyncTablet | null, base: SyncBase | null) {

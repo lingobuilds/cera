@@ -101,7 +101,7 @@ export class Vault {
     return this.decode(path.basename(file), await fs.readFile(file, "utf8"));
   }
 
-  async write(file: string, data: string) {
-    return writeFileAtomic(file, this.encode(path.basename(file), data));
+  async write(file: string, data: string, durable = true) {
+    return writeFileAtomic(file, this.encode(path.basename(file), data), durable);
   }
 }

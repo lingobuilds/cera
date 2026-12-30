@@ -20,6 +20,13 @@ interface BaseFile {
   tablets: Bases;
 }
 
+export interface SyncDigests {
+  version: number;
+  home: string | null;
+  stamp: string | null;
+  tablets: [id: string, state: string][];
+}
+
 export interface SyncExport {
   version: number;
   home: string | null;
@@ -53,7 +60,9 @@ export interface SyncApplied {
 }
 
 export interface SyncPeer {
-  export(peer: string | null): Promise<SyncExport>;
+  /** Null when the other device runs a version without it. Everything is then exported. */
+  digests?(peer: string | null): Promise<SyncDigests | null>;
+  export(peer: string | null, ids?: string[]): Promise<SyncExport>;
   apply(request: SyncImport): Promise<SyncApplied>;
 }
 
@@ -140,10 +149,16 @@ function assertPlain(store: CeraStore): void {
 /** Direct access to a home on this machine. The remote side of an SSH sync runs this too. */
 export function localPeer(store: CeraStore): SyncPeer {
   return {
-    async export(peer) {
+    async digests(peer) {
       assertPlain(store);
       const base = await readBase(store, peer);
-      return { version: VERSION, home: await homeId(store, false), stamp: base?.stamp ?? null, tablets: await store.syncSnapshot() };
+      const tablets = [...await store.syncDigests()].map(([id, b]): [string, string] => [id, b.state]);
+      return { version: VERSION, home: await homeId(store, false), stamp: base?.stamp ?? null, tablets };
+    },
+    async export(peer, ids) {
+      assertPlain(store);
+      const base = await readBase(store, peer);
+      return { version: VERSION, home: await homeId(store, false), stamp: base?.stamp ?? null, tablets: await store.syncSnapshot(ids) };
     },
     async apply(request) {
       assertPlain(store);
@@ -190,27 +205,55 @@ function describe(changes: SyncChange[], before: Map<string, SyncTablet>): SideR
   return report;
 }
 
+function checkDigests(value: SyncDigests): Map<string, string> {
+  if (value.version !== VERSION || !Array.isArray(value.tablets)) {
+    throw new Error("The other device uses another sync version. Update Cera on both.");
+  }
+  const states = new Map(value.tablets);
+  if (states.size !== value.tablets.length || [...states].some(([id, state]) => !validTabletId(id) || typeof state !== "string")) {
+    throw new Error("The other device sent an invalid tablet list.");
+  }
+  return states;
+}
+
 export async function syncHomes(
   store: CeraStore, peer: SyncPeer, opts: { dryRun?: boolean; allowDeletes?: boolean } = {}
 ): Promise<SyncReport> {
   assertPlain(store);
   const own = await homeId(store, false);
-  const remote = await peer.export(own);
+  // Tablets with the same state on both sides are neither read nor sent.
+  const listed = await peer.digests?.(own) ?? null;
+  const theirs = listed && checkDigests(listed);
+  const ours = listed && await store.syncDigests();
+  const agreed: Bases = [];
+  let wantHere: string[] | undefined;
+  let wantThere: string[] | undefined;
+  if (theirs && ours) {
+    for (const [id, base] of ours) if (theirs.get(id) === base.state) agreed.push([id, base]);
+    const same = new Set(agreed.map(([id]) => id));
+    wantHere = [...ours.keys()].filter(id => !same.has(id));
+    wantThere = [...theirs.keys()].filter(id => !same.has(id));
+  }
+  const remote: SyncExport = listed && !wantThere?.length ? { ...listed, tablets: [] } : await peer.export(own, wantThere);
   if (remote?.version !== VERSION || !Array.isArray(remote.tablets)) {
     throw new Error("The other device uses another sync version. Update Cera on both.");
   }
   if (own && own === remote.home) {
     throw new Error(SAME_HOME);
   }
+  if (listed && (remote.home !== listed.home || remote.stamp !== listed.stamp)) throw new Error(CHANGED_HOME);
   remote.tablets.forEach(checkSyncTablet);
 
   const known = await readBase(store, remote.home);
   const base = new Map(known && known.stamp === remote.stamp ? known.tablets : []);
-  const here = new Map((await store.syncSnapshot()).map(t => [t.tablet.id, t]));
+  const here = new Map((wantHere?.length === 0 ? [] : await store.syncSnapshot(wantHere)).map(t => [t.tablet.id, t]));
   const there = new Map(remote.tablets.map(t => [t.tablet.id, t]));
   if (there.size !== remote.tablets.length) throw new Error("The other device sent a duplicate tablet.");
+  // A tablet that vanished in between would look deleted, and an extra one was never compared.
+  for (const [side, wanted] of [[here, wantHere], [there, wantThere]] as const) {
+    if (wanted && (side.size !== wanted.length || wanted.some(id => !side.has(id)))) throw new Error(CHANGED_HOME);
+  }
 
-  const agreed: Bases = [];
   const conflicts: string[] = [];
   const forHere: SyncChange[] = [];
   const forThere: SyncChange[] = [];
@@ -225,10 +268,14 @@ export async function syncHomes(
     }
   }
 
-  for (const [changes, side, name] of [[forHere, here, "this device"], [forThere, there, "the other device"]] as const) {
+  agreed.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+
+  for (const [changes, total, name] of [
+    [forHere, ours?.size ?? here.size, "this device"], [forThere, theirs?.size ?? there.size, "the other device"],
+  ] as const) {
     const deletes = changes.filter(c => !c.value).length;
-    if (!opts.dryRun && !opts.allowDeletes && deletes > 1 && deletes * 2 > side.size) {
-      throw new Error(`This would delete ${deletes} of ${side.size} tablets on ${name}. Nothing was changed. Check with --dry-run, then use --allow-deletes if that is right.`);
+    if (!opts.dryRun && !opts.allowDeletes && deletes > 1 && deletes * 2 > total) {
+      throw new Error(`This would delete ${deletes} of ${total} tablets on ${name}. Nothing was changed. Check with --dry-run, then use --allow-deletes if that is right.`);
     }
   }
 
@@ -237,6 +284,8 @@ export async function syncHomes(
     conflicts, backupHere: null, backupThere: null,
   };
   if (opts.dryRun) return report;
+  if (!forHere.length && !forThere.length && known && known.stamp === remote.stamp &&
+      JSON.stringify(known.tablets) === JSON.stringify(agreed)) return report;
 
   // The other side goes first: if it is out of reach, this home is still untouched.
   const stamp = crypto.randomBytes(16).toString("hex");
@@ -272,14 +321,24 @@ export function renderSyncReport(report: SyncReport, name: string): string {
   ].join("\n");
 }
 
+async function readInput(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8").trim();
+}
+
 /** Serves one request of `cera sync` from another machine over stdin and stdout. */
 export async function runSyncPeer(store: CeraStore, action: string, peer?: string): Promise<void> {
-  let reply: SyncExport | SyncApplied;
-  if (action === "export") reply = await localPeer(store).export(peer ?? null);
+  let reply: SyncDigests | SyncExport | SyncApplied;
+  if (action === "digests") reply = (await localPeer(store).digests!(peer ?? null))!;
+  else if (action === "export") {
+    const input = await readInput(); // Older versions send nothing and get everything.
+    const ids: unknown = input ? JSON.parse(input) : undefined;
+    if (ids !== undefined && !(Array.isArray(ids) && ids.every(validTabletId))) throw new Error("Invalid sync request.");
+    reply = await localPeer(store).export(peer ?? null, ids);
+  }
   else if (action === "apply") {
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-    reply = await localPeer(store).apply(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    reply = await localPeer(store).apply(JSON.parse(await readInput()));
   } else throw new Error("cera sync-peer is started by cera sync.");
   await new Promise<void>((resolve, reject) =>
     process.stdout.write(`\n${PREFIX}${JSON.stringify(reply)}\n`, error => error ? reject(error) : resolve()));
@@ -317,7 +376,15 @@ export function sshPeer(host: string, opts: { command?: string } = {}): SyncPeer
     return JSON.parse(line.slice(PREFIX.length)) as T;
   };
   return {
-    export: peer => call<SyncExport>(peer ? `export ${peer}` : "export"),
+    async digests(peer) {
+      try {
+        return await call<SyncDigests>(peer ? `digests ${peer}` : "digests");
+      } catch (error) {
+        if (/cera sync-peer is started by cera sync/.test((error as Error).message)) return null; // An older version.
+        throw error;
+      }
+    },
+    export: (peer, ids) => call<SyncExport>(peer ? `export ${peer}` : "export", ids && JSON.stringify(ids)),
     apply: request => call<SyncApplied>("apply", JSON.stringify(request)),
   };
 }

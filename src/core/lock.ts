@@ -239,15 +239,16 @@ export async function syncParent(file: string): Promise<void> {
 
 /**
  * Atomic temp-file write + rename with Windows EPERM/EBUSY retry handling.
+ * Caches that are verified and rebuilt when read can skip the flush to disk with `durable` false.
  */
-export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+export async function writeFileAtomic(filePath: string, content: string, durable = true): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const handle = await fs.open(tmpPath, "wx", 0o600);
   try {
     try {
       await handle.writeFile(content, "utf8");
-      await handle.sync();
+      if (durable) await handle.sync();
     } finally { await handle.close(); }
   } catch (error) {
     await fs.unlink(tmpPath).catch(() => {});
@@ -258,7 +259,8 @@ export async function writeFileAtomic(filePath: string, content: string): Promis
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
       await fs.rename(tmpPath, filePath);
-      return syncParent(filePath);
+      if (durable) await syncParent(filePath);
+      return;
     } catch (err: unknown) {
       lastErr = err;
       const code = (err as NodeJS.ErrnoException)?.code;

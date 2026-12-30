@@ -10,7 +10,7 @@ import { CeraStore } from "../core/store.js";
 import { MAX_TABLET_ACTIVE_CHARS, measureEntriesChars } from "../core/format.js";
 import { checkSyncTablet, mergeTablet, stateDigest, SyncTablet } from "../core/merge.js";
 import { Handoff, Tablet, TabletEntry } from "../core/types.js";
-import { localPeer, sshPeer, syncHomes, SyncPeer } from "../core/sync.js";
+import { localPeer, renderSyncReport, sshPeer, syncHomes, SyncPeer } from "../core/sync.js";
 
 async function tempDir(t: TestContext): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-sync-"));
@@ -195,11 +195,12 @@ test("damaged, encrypted, copied and invalid homes are refused before any change
   await assert.rejects(syncHomes(pc, localPeer(new CeraStore(path.join(dir, "kopya")))), /same sync ID/);
   await pc.backup(path.join(dir, "enc"), false, path.join(dir, "key"));
   await assert.rejects(syncHomes(pc, localPeer(new CeraStore(path.join(dir, "enc"), path.join(dir, "key")))), /encrypted/);
+  await vds.saveEntry({ tablet: "b", text: "only changed tablets are sent" });
   const real = localPeer(vds);
   for (const break_ of [(x: any) => { x.tablet.id = "../../kacak"; }, (x: any) => { x.tablet.entries[0].agent = "a|b"; },
     (x: any) => { x.tablet.entries[0].at = "dün"; }, (x: any) => { x.tablet.title = "a\n## Entries"; }]) {
-    await assert.rejects(syncHomes(pc, { ...real, export: async p => {
-      const e = structuredClone(await real.export(p));
+    await assert.rejects(syncHomes(pc, { ...real, export: async (p, ids) => {
+      const e = structuredClone(await real.export(p, ids));
       break_(e.tablets[0]);
       return e;
     } }), /invalid tablet/);
@@ -569,4 +570,129 @@ test("export-only fallback sync rejects duplicate tablet IDs before mutating eit
   await assert.rejects(syncHomes(storeA, legacyDupPeer), /duplicate tablet|inconsistent sync snapshot/i);
   assert.equal((await storeA.getTablet("demo"))?.entries.length, 1);
   assert.equal((await storeB.getTablet("demo"))?.entries.length, 1);
+});
+
+test("one-sided selective sync reports accurate new note counts", async t => {
+  const dir = await tempDir(t);
+  const pc = new CeraStore(path.join(dir, "pc"));
+  const vds = new CeraStore(path.join(dir, "vds"));
+  await pc.saveEntry({ tablet: "proj", text: "seed", agent: "codex" });
+  await syncHomes(pc, localPeer(vds));
+
+  await vds.saveEntry({ tablet: "proj", text: ["n1", "n2", "n3"], agent: "claude" });
+  const repRemote = await syncHomes(pc, localPeer(vds));
+  assert.deepEqual(repRemote.here.updated, [{ id: "proj", notes: 3 }]);
+  assert.match(renderSyncReport(repRemote, "vds"), /~ proj \(3 new notes\)/);
+
+  await pc.saveEntry({ tablet: "proj", text: ["n4", "n5"], agent: "codex" });
+  const repLocal = await syncHomes(pc, localPeer(vds));
+  assert.deepEqual(repLocal.there.updated, [{ id: "proj", notes: 2 }]);
+  assert.match(renderSyncReport(repLocal, "vds"), /~ proj \(2 new notes\)/);
+});
+
+test("selective sync aborts before mutating either home when remote home ID changes between digests() and apply()", async t => {
+  const dir = await tempDir(t);
+  const pc = new CeraStore(path.join(dir, "pc"));
+  const vds = new CeraStore(path.join(dir, "vds"));
+  const impostor = new CeraStore(path.join(dir, "impostor"));
+
+  await pc.saveEntry({ tablet: "shared", text: "seed", agent: "codex" });
+  await syncHomes(pc, localPeer(vds));
+
+  // Impostor is a different home that happens to hold a tablet with the same name & state.
+  await impostor.saveEntry({ tablet: "shared", text: "seed", agent: "codex" });
+  await syncHomes(impostor, localPeer(new CeraStore(path.join(dir, "other"))));
+
+  // PC deletes 'shared' locally, so selective sync goes straight from digests() to apply() (del-there) without export().
+  await pc.deleteTablet("shared");
+
+  const vdsPeer = localPeer(vds);
+  const impPeer = localPeer(impostor);
+  const swappedPeer: SyncPeer = {
+    digests: p => vdsPeer.digests!(p),
+    export: (p, ids) => vdsPeer.export(p, ids),
+    apply: req => impPeer.apply(req),
+  };
+
+  await assert.rejects(syncHomes(pc, swappedPeer), /changed during the sync/);
+  assert.ok(await impostor.getTablet("shared"), "impostor home must not be mutated or deleted when remote home ID changed");
+});
+
+test("selective sync skips no-op updates when a changed tablet reverts to base before export", async t => {
+  const dir = await tempDir(t);
+  const pc = new CeraStore(path.join(dir, "pc"));
+  const vds = new CeraStore(path.join(dir, "vds"));
+  await pc.saveEntry({ tablet: "flip", text: "seed", agent: "codex" });
+  await syncHomes(pc, localPeer(vds));
+
+  // Pin on VDS so digests() sees a remote-only change, then unpin before export() runs.
+  await vds.updateTabletState("flip", { pinned: true });
+  const inner = localPeer(vds);
+  const revertingRemote: SyncPeer = {
+    digests: p => inner.digests!(p),
+    export: async (p, ids) => {
+      await vds.updateTabletState("flip", { pinned: false });
+      return inner.export(p, ids);
+    },
+    apply: req => inner.apply(req),
+  };
+
+  const rep = await syncHomes(pc, revertingRemote);
+  assert.deepEqual(rep.here, { created: [], deleted: [], updated: [] }, "reverted tablet must not report a spurious update");
+  assert.equal(rep.backupHere, null, "no-op revert must not trigger a local backup");
+});
+
+test("an unchanged sync exchanges digests only, and an older peer still gets everything", async t => {
+  const { pc, vds } = await pair(t);
+  for (const id of ["a", "b", "c"]) await pc.saveEntry({ tablet: id, text: "note " + id });
+  await syncHomes(pc, localPeer(vds));
+  const inner = localPeer(vds);
+  const asked: (string[] | undefined)[] = [];
+  let applied = 0;
+  const watched: SyncPeer = {
+    digests: p => inner.digests!(p),
+    export: (p, ids) => { asked.push(ids); return inner.export(p, ids); },
+    apply: r => { applied++; return inner.apply(r); },
+  };
+  await syncHomes(pc, watched);
+  assert.deepEqual([asked, applied], [[], 0]);
+  await vds.saveEntry({ tablet: "b", text: "more" });
+  await syncHomes(pc, watched);
+  assert.deepEqual([asked, applied], [[["b"]], 1]);
+  await same(pc, vds);
+
+  await vds.saveEntry({ tablet: "c", text: "from an older version" });
+  await syncHomes(pc, { export: p => inner.export(p), apply: r => inner.apply(r) });
+  await same(pc, vds);
+  assert.deepEqual(await texts(pc, "c"), ["from an older version", "note c"]);
+});
+
+test("a tablet that vanishes while a sync runs stops it, and the next one deletes the copy", async t => {
+  const { pc, vds, sync } = await pair(t);
+  await pc.saveEntry({ tablet: "ghost", text: "original" });
+  await sync();
+  await vds.saveEntry({ tablet: "ghost", text: "remote edit" });
+  const inner = localPeer(vds);
+  await assert.rejects(syncHomes(pc, { ...inner, export: async (p, ids) => {
+    await vds.deleteTablet("ghost");
+    return inner.export(p, ids);
+  } }), /changed during the sync/);
+  assert.ok(await pc.getTablet("ghost"));
+  await sync();
+  assert.equal(await pc.getTablet("ghost"), null);
+});
+
+test("digests notice every change, also with a damaged cache", async t => {
+  const { pc } = await pair(t);
+  const fresh = async () => (await pc.syncSnapshot()).map(x => [x.tablet.id, stateDigest(x)]).sort();
+  const listed = async () => [...await pc.syncDigests()].map(([id, b]) => [id, b.state]).sort();
+  for (let i = 0; i < 12; i++) {
+    await pc.saveEntry({ tablet: "t" + i % 3, text: `${i} ` + "long text ".repeat(30) });
+    assert.deepEqual(await listed(), await fresh());
+  }
+  await pc.updateTabletState("t1", { pinned: true });
+  assert.deepEqual(await listed(), await fresh());
+  await pc.deleteTablet("t0");
+  await fs.writeFile(path.join(pc.rootDir, ".search", "sync.v1.json"), "damaged");
+  assert.deepEqual(await listed(), await fresh());
 });
