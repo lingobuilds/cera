@@ -8,17 +8,21 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { CeraStore } from "../core/store.js";
-import { consoleLink, findRunningUiServer, openInBrowser, startUiServer } from "../ui/server.js";
+import { listenForBrowser, consoleLink, findRunningUiServer, openInBrowser, startUiServer } from "../ui/server.js";
 
 const execFileAsync = promisify(execFile);
 const DIST_CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli.js");
 
-async function listen(server: http.Server): Promise<number> {
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  return address.port;
-}
+test("console discovery avoids ports blocked by Fetch and falls back when occupied", async t => {
+  const first = http.createServer((_req, res) => res.end("ok"));
+  const second = http.createServer((_req, res) => res.end("ok"));
+  t.after(() => { first.close(); second.close(); });
+  const port = await listenForBrowser(first, "127.0.0.1", 5060);
+  assert.notEqual(port, 5060);
+  const other = await listenForBrowser(second, "127.0.0.1", port);
+  assert.notEqual(port, other);
+  for (const p of [port, other]) assert.equal(await (await fetch(`http://127.0.0.1:${p}`)).text(), "ok");
+});
 
 test("a local program without the private link cannot obtain the console session", async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cera-session-"));
@@ -78,7 +82,7 @@ test("the CLI does not trust or reveal the session to another program on the rec
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ home: dir, proof: "0".repeat(64) }));
   });
-  const port = await listen(squatter);
+  const port = await listenForBrowser(squatter, "127.0.0.1", 0);
   t.after(async () => {
     await new Promise(resolve => squatter.close(resolve));
     await fs.rm(dir, { recursive: true, force: true });
