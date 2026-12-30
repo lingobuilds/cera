@@ -16,7 +16,7 @@ Each project has a **wax tablet** (`~/.cera/tablets/*.md`) with a short active s
 
 ## Measured token cost
 
-We measured four ways to read the same Cera project in a Turkish sandbox with 30 projects and 12 tasks. The test checked the preference, latest decision, first assigned task and two updates. A brief returns selected context. Open the tablet when you need more detail.
+With [Cera v0.1.1](https://github.com/lingobuilds/cera/tree/v0.1.1), we measured four ways to read the same Cera project in a Turkish sandbox with 30 projects and 12 tasks. The test checked the preference, latest decision, first assigned task and two updates. A brief returns selected context. Open the tablet when you need more detail.
 
 | Strategy | First check | 10 checks | 10 checks + 1 save |
 |---|---:|---:|---:|
@@ -27,7 +27,7 @@ We measured four ways to read the same Cera project in a Turkish sandbox with 30
 
 Each cell is the median of three runs with `o200k_base`. Counts include tool definitions, names, JSON arguments and text replies. Lite used **90.0% fewer tokens** than revision-aware map + open for ten checks. Standard cost less when the client also saved a note because Lite had to load the remaining tools.
 
-Run `npm run build` and then `node scripts/measure-memory.mjs` three times from a source checkout. Random IDs cause small variations. [Raw runs and scale checks](CERA-SANDBOX.md) are available in Turkish. Small projects can cost less to read directly.
+Run `npm run build` and then `node scripts/measure-memory.mjs` three times from a v0.1.1 source checkout. Random IDs cause small variations. See the [raw results and scale checks](CERA-SANDBOX.md). Small projects can cost less to read directly.
 
 **Your usage.** The console and `cera doctor` count arguments and replies from successful MCP calls locally, excluding tool schemas and protocol envelopes. The all-time savings percentage estimates a full-memory alternative using assumed costs. Neither number measures provider billing, quota or client caching.
 
@@ -41,7 +41,7 @@ Run `npm run build` and then `node scripts/measure-memory.mjs` three times from 
 - Normal searches give previews and references. An exact match past the preview returns the source. For a complete note use `q: "tablet#id"`. Rewritten tablets carry a SHA-256 checksum over metadata, notes and tasks. New archive rows carry individual checksums. Changing protected text by hand can prevent reads. Legacy rows without checksums remain readable. Checksums detect changes and do not repair missing data.
 - Optional CPU search uses [multilingual MiniLM](https://huggingface.co/Xenova/paraphrase-multilingual-MiniLM-L12-v2). Run `python3 scripts/install-embeddings.py` (or `py -3.14 scripts/install-embeddings.py` on Windows) once. The installer downloads and verifies the model and creates an isolated Python environment in `~/.cache/cera/minilm`. Set `CERA_MODEL_DIR` for a different trusted installation directory. Use `q: "~how do I reset my password?"` to rank by meaning plus keyword relevance. The model scores the full note in overlapping 128-token windows and keeps the best match. Plain search and ID reads still cover the full text. The local `minilm-v1.sqlite` cache in the Cera home contains content hashes and vectors shared by processes, including older versions until the cache is cleared. Treat it as private. Model errors and timeouts return labeled keyword results. Inference uses no network.
 
-See [comparison and scale results](CERA-COMPARISON.md) (Turkish). Run `node scripts/scale-memory.mjs` after building for the seven-client check.
+See [comparison and scale results](CERA-COMPARISON.md). Run `node scripts/scale-memory.mjs` after building for the seven-client check.
 
 ## Optional encrypted storage
 
@@ -134,6 +134,10 @@ Linked clients launch `cera mcp` over stdio. A separate background service is op
 Plus standard stdio MCP & CLI (`cera map`, `cera open`, `cera save`, `cera handoff`) for any other tool.
 
 ---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, tests and what to include in a pull request. To report a vulnerability, follow the [private reporting instructions](SECURITY.md#reporting-a-vulnerability).
 
 ## License
 
