@@ -246,5 +246,5 @@ test("cera sync works through ssh, ignores login output and explains an old remo
   await same(pc, vds);
   await assert.rejects(run("vds", "--remote-cera", path.join(bin, "old")), /too old for sync/);
   await assert.rejects(run("vds", "--remote-cera", path.join(bin, "yok")), /not found on vds/);
-  await assert.rejects(run("vds", "--dryrun"), /Use cera sync/);
+  await assert.rejects(run("vds", "--dryrun"), /Unknown option '--dryrun' for cera sync/);
 });

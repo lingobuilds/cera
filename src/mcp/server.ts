@@ -157,7 +157,7 @@ export function createCeraMcpServer(store = new CeraStore(), lite = false, ident
         if (!updated) {
           return reply(args, `Handoff #${doneId} not found on '${tablet}'.`);
         }
-        return reply(args, `DONE handoff #${doneId} on ${updated.id} (rev:${updated.rev})`);
+        return reply(args, `DONE handoff #${doneId.slice(doneId.indexOf("#") + 1)} on ${updated.id} (rev:${updated.rev})`);
       }
       if (!task) {
         const view = await store.getTablet(tablet);

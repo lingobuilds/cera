@@ -96,7 +96,8 @@ export function normalizeForSearch(text: string): string {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-export function renderSearchWire(query: string, hits: SearchHit[]): string {
+/** `reference` is the resolved tablet#ID when the query names one note, which is then shown in full. */
+export function renderSearchWire(query: string, hits: SearchHit[], reference = query.toLowerCase()): string {
   if (hits.length === 0) {
     return `SEARCH "${query}" (0 hits — no matching notes in tablets or archive)`;
   }
@@ -124,7 +125,7 @@ export function renderSearchWire(query: string, hits: SearchHit[]): string {
       tagParts.push(h.source);
     }
     if (h.entryId) tagParts.push(`#${h.entryId}`);
-    const exact = h.entryId && query.toLowerCase() === `${h.tabletId}#${h.entryId}`;
+    const exact = h.entryId && reference === `${h.tabletId}#${h.entryId}`;
     lines.push(`- [${tagParts.join("|")}] ${exact ? h.text : body}`);
   }
   return lines.join("\n");
