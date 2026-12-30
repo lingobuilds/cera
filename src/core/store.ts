@@ -32,6 +32,7 @@ import {
   sameAgent,
   MAX_SUMMARY_CHARS,
   MAX_TABLET_ACTIVE_CHARS,
+  MAX_NOTE_CHARS,
   measureEntriesChars,
   normalizeForSearch,
   noteDigest,
@@ -812,6 +813,9 @@ export class CeraStore {
     if (!isEntryKind(kind)) throw new Error("Expected kind fact, decision, next or gotcha.");
     const batch = Array.isArray(params.text);
     const texts = (typeof params.text === "string" ? [params.text] : params.text).map(t => t.trim());
+    if (texts.some(t => t.length > MAX_NOTE_CHARS)) {
+      throw new Error(`Note exceeds ${MAX_NOTE_CHARS} characters. Split it into smaller notes.`);
+    }
     if (!texts.length || texts.some(t => !t)) throw new Error("Entry text cannot be empty.");
     if (texts.length > 128) throw new Error("At most 128 notes per batch.");
     assertStorable(...texts, agent, params.summary, params.title, ...(params.tags ?? []));

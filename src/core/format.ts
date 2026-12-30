@@ -14,6 +14,8 @@ export const MAX_TABLET_ACTIVE_CHARS = 1600;
 export const MAX_SUMMARY_CHARS = 120;
 /** Preview budget for notes. Full task text is available through the task list. */
 export const MAX_ENTRY_CHARS = 220;
+/** Largest note accepted on write. Longer notes saved by earlier versions stay readable. */
+export const MAX_NOTE_CHARS = 65_536;
 
 /**
  * Character-based estimate. Language, content and tokenizer change the actual count.
