@@ -45,6 +45,7 @@ import {
   taskRoute,
 } from "./format.js";
 import { withFileLock, writeFileAtomic } from "./lock.js";
+import { readUtf8 } from "./vault.js";
 
 /**
  * Typical baseline overhead of a traditional 2nd-brain / Graph-RAG MCP server:
@@ -197,7 +198,8 @@ export class CeraStore {
   async backup(directory: string, restore = false, newKey?: string): Promise<number> {
     const manifest = "cera-backup.json";
     const expected = restore ? JSON.parse(await fs.readFile(path.join(this.rootDir, manifest), "utf8")) : null;
-    if (restore && (expected?.version !== 1 || !Array.isArray(expected.files))) throw new Error("Invalid backup");
+    if (restore && (expected?.version !== 1 || !Array.isArray(expected.files) ||
+      expected.files.some((f: { id?: unknown; digest?: unknown } | null) => typeof f?.id !== "string" || typeof f.digest !== "string"))) throw new Error("Invalid backup");
     if (newKey && (restore || this.vault.encrypted)) throw new Error("Encrypt a plaintext home only.");
     if (newKey) {
       const parent = await fs.realpath(path.dirname(path.resolve(newKey)));
@@ -212,23 +214,28 @@ export class CeraStore {
     }
     const files: { id: string; digest: string }[] = [];
     const ids = [];
-    for await (const id of this.tabletIds()) ids.push(id);
+    for await (const id of this.tabletIds(!restore)) ids.push(id);
     ids.sort();
     if (restore && JSON.stringify(ids) !== JSON.stringify(expected.files.map((f: { id: string }) => f.id))) {
       throw new Error("Backup tablet list mismatch");
     }
     await fs.mkdir(directory, { mode: 0o700 });
-    if (newKey) await Vault.create(directory, newKey);
-    else await this.vault.mark(directory);
+    try {
+      if (newKey) await Vault.create(directory, newKey);
+      else await this.vault.mark(directory);
+    } catch (error) {
+      await fs.rm(directory, { recursive: true, force: true }).catch(() => {}); // Created above, still empty.
+      throw error;
+    }
     const target = new CeraStore(directory, newKey ?? this.keyFile);
     await target.ensureDirs();
     for (const id of ids) {
-      await this.withTabletLock(id, async () => {
-        const md = await fs.readFile(this.tabletPath(id), "utf8");
-        if (parseTabletMarkdown(this.vault.decode(id + ".md", md), id).id !== id) throw new Error("Unexpected tablet ID");
+      const copy = async () => {
+        if (!await this.readTablet(id)) throw new Error("Missing tablet " + id);
+        const md = await readUtf8(this.tabletPath(id));
         const file = this.archivePath(id);
         await readAllArchive(file, true, this.vault);
-        const log = await fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+        const log = await readUtf8(file).catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return "";
           throw error;
         });
@@ -245,7 +252,10 @@ export class CeraStore {
           if (log) await writeFileAtomic(target.archivePath(id), log);
         }
         files.push({ id, digest });
-      });
+      };
+      // A backup is a finished snapshot and may be read-only, so restoring takes no locks in it.
+      if (restore) await copy();
+      else await this.withTabletLock(id, copy);
     }
     if (!restore && !newKey) await writeFileAtomic(path.join(directory, manifest), JSON.stringify({ version: 1, files }));
     return files.length;
@@ -294,8 +304,8 @@ export class CeraStore {
     }
   }
 
-  private async *tabletIds() {
-    await this.ensureDirs();
+  private async *tabletIds(createDirs = true) {
+    if (createDirs) await this.ensureDirs();
     for (const file of await fs.readdir(this.tabletsDir)) {
       if (!file.endsWith(".md")) continue;
       const id = file.slice(0, -3);
@@ -590,7 +600,7 @@ export class CeraStore {
     }
     hits.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
-      return (b.at || "").localeCompare(a.at || "");
+      return String(b.at ?? "").localeCompare(String(a.at ?? ""));
     });
     const top = hits.slice((page - 1) * limit, page * limit);
     const hasMore = page * limit < hits.length;
@@ -1236,9 +1246,12 @@ export class CeraStore {
   async getActivity(limit = 30): Promise<ActivityEvent[]> {
     // Rotation between the two reads would return the same rows twice.
     return withFileLock(this.lockPath("metrics"), async () => {
-      const recent = (await readTail<ActivityEvent>(this.activityPath, limit, this.vault)).reverse();
+      const usable = (row: ActivityEvent) =>
+        [row.at, row.agent, row.action, row.detail, row.tablet].every(value => value === undefined || typeof value === "string") &&
+        [row.tokensSent, row.tokensSaved].every(value => value === undefined || Number.isFinite(value));
+      const recent = (await readTail(this.activityPath, limit, this.vault, usable)).reverse();
       if (recent.length >= limit) return recent;
-      const older = await readTail<ActivityEvent>(this.activityPath + ".previous", limit - recent.length, this.vault);
+      const older = await readTail(this.activityPath + ".previous", limit - recent.length, this.vault, usable);
       return recent.concat(older.reverse());
     });
   }
