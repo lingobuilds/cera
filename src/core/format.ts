@@ -23,8 +23,13 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 3.8);
 }
 
-export function slugify(raw: string): string {
-  const name = raw.trim().normalize("NFC").toLowerCase();
+// "I" is the capital of "ı" in Turkish and of "i" elsewhere. ş, ğ, ı and İ mark a name as Turkish.
+function lowerName(raw: string): string {
+  const name = raw.trim().normalize("NFC");
+  return (/[şŞğĞıİ]/.test(name) ? name.replace(/İ/g, "i").replace(/I/g, "ı") : name).toLowerCase();
+}
+
+function slugOf(name: string): string {
   // Keep existing ASCII IDs addressable. A suffix distinguishes lossy transliterations.
   const unicode = /[^\x00-\x7f]/.test(name) && /[\p{L}\p{N}]/u.test(name);
   const cleaned = name.normalize("NFKD").replace(/\p{M}/gu, "").replace(/ı/g, "i")
@@ -36,8 +41,26 @@ export function slugify(raw: string): string {
     const suffix = createHash("sha256").update(name).digest("hex").slice(0, 12);
     return (cleaned.slice(0, 35).replace(/-+$/, "") || "tablet") + "-" + suffix;
   }
+  return cleaned;
+}
+
+export function slugify(raw: string): string {
+  const cleaned = slugOf(lowerName(raw));
   if (!cleaned) throw new Error("A tablet ID must include a letter (a-z), number or underscore.");
   return cleaned;
+}
+
+/** IDs that 0.1.2 ("Işık" and "ışık" differed) and 0.1.0 ("Çağrı" was a-r) gave this name. */
+export function formerSlugs(raw: string): { hashed: string; lossy: string } {
+  const lossy = raw.toLowerCase().trim().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+/, "").slice(0, 48).replace(/-+$/, "");
+  return { hashed: slugOf(raw.trim().normalize("NFC").toLowerCase()), lossy };
+}
+
+/** A lone surrogate has no UTF-8 form: it would be stored as U+FFFD and fail the next integrity check. */
+export function assertStorable(...values: (string | undefined)[]): void {
+  if (values.some(value => value !== undefined && /\p{Cs}/u.test(value))) {
+    throw new Error("Text contains an unpaired surrogate (half of a split emoji). Nothing was saved.");
+  }
 }
 
 export function clampText(text: string, maxChars: number): string {
@@ -73,7 +96,8 @@ export function normalizeForSearch(text: string): string {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-export function renderSearchWire(query: string, hits: SearchHit[]): string {
+/** `reference` is the resolved tablet#ID when the query names one note, which is then shown in full. */
+export function renderSearchWire(query: string, hits: SearchHit[], reference = query.toLowerCase()): string {
   if (hits.length === 0) {
     return `SEARCH "${query}" (0 hits — no matching notes in tablets or archive)`;
   }
@@ -101,7 +125,7 @@ export function renderSearchWire(query: string, hits: SearchHit[]): string {
       tagParts.push(h.source);
     }
     if (h.entryId) tagParts.push(`#${h.entryId}`);
-    const exact = h.entryId && query.toLowerCase() === `${h.tabletId}#${h.entryId}`;
+    const exact = h.entryId && reference === `${h.tabletId}#${h.entryId}`;
     lines.push(`- [${tagParts.join("|")}] ${exact ? h.text : body}`);
   }
   return lines.join("\n");
@@ -293,7 +317,15 @@ export const MAX_MAP_CHARS = 960;
 
 export function addressedTo(h: Handoff, agent?: string): boolean {
   const target = h.progress?.owner ?? h.to.toLowerCase();
-  return !agent || target === "any" || target === agent.toLowerCase();
+  return !agent || target === "any" || sameAgent(target, agent);
+}
+
+const AGENT_FAMILIES: Record<string, string[]> = { claude: ["claude-code", "claude-desktop"], gemini: ["gemini-cli"] };
+
+/** `cera init` binds IDs such as claude-code, while people and other agents write "claude". */
+export function sameAgent(name: string, agent: string): boolean {
+  const [a, b] = [name.toLowerCase(), agent.toLowerCase()];
+  return a === b || Boolean(Object.hasOwn(AGENT_FAMILIES, a) && AGENT_FAMILIES[a].includes(b));
 }
 
 export function taskRoute(h: Handoff): string {
@@ -315,12 +347,16 @@ export function renderMapWire(
   if (profile) {
     lines.push("PROFILE:");
     let used = 0;
+    let shown = 0;
     for (const e of profile.entries.slice(-4).reverse()) {
       const item = clampText(e.text, 120);
       if (used + item.length > 360) break;
       lines.push(`- ${item}`);
       used += item.length;
+      shown += 1;
     }
+    const hidden = profile.entries.length - shown;
+    if (hidden) lines.push(`(+${hidden} more: cera_map(q:"profile"))`);
   }
 
   const tasks: string[] = [];

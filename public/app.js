@@ -1,4 +1,4 @@
-import { $, esc, relTime } from "./shared.js";
+import { $, esc, relTime, agentState, keepFocus } from "./shared.js";
 import { createOrbit, AGENT_GLYPHS } from "./orbit.js";
 import { renderLedger } from "./ledger.js";
 import { renderTabula } from "./tabula.js";
@@ -134,10 +134,12 @@ function renderView({ enteringLedger = false } = {}) {
     appState.selectedAgentId = (agents.find(a => a.linked) || agents.find(a => a.detected) || agents[0]).id;
   }
   // Keep all 3 gallery slides hydrated so lateral glides never pass over a blank stage!
-  renderMemory();
-  orbit(appState.data, appState.selectedAgentId, appState.verifiedMcp.byAgent);
-  renderAgentBar();
-  renderLedger(appState, openTablet, { enterKick: enteringLedger });
+  keepFocus(() => {
+    renderMemory();
+    orbit(appState.data, appState.selectedAgentId, appState.verifiedMcp.byAgent);
+    renderAgentBar();
+    renderLedger(appState, openTablet, { enterKick: enteringLedger });
+  });
 }
 
 /* ---------------- REFRESH ---------------- */
@@ -180,7 +182,7 @@ async function refresh({ forceAll = false } = {}) {
       for (const select of [$("handoffTo"), $("assignAgent")]) {
         const current = select.value;
         select.replaceChildren(...recipients.map(a => new Option(
-          a.label + (a.linked === undefined ? "" : a.linked ? " · linked" : " · unlinked"), a.id
+          a.label + (a.linked === undefined ? "" : a.configError ? " · config unreadable" : a.linked ? " · linked" : " · unlinked"), a.id
         )));
         select.value = current || "any";
       }
@@ -343,26 +345,23 @@ function renderMemory() {
   $("taskTotal").textContent = $("mobileHandoffsCount").textContent = String(openCount - sealedCount);
   $("mobileHandoffsCount").title = `${sealedCount} sealed tasks excluded`;
 
+  const damaged = appState.data?.unreadable || [];
+  $("damagedNotice").classList.toggle("hidden", !damaged.length);
+  $("damagedNotice").textContent = damaged.length
+    ? `Unreadable, files left unchanged: ${damaged.map(d => `${d.id} (${d.error})`).join(" · ")}` : "";
+
   renderTabula(appState, { openTablet, openNewModal });
   renderDroplets();
 }
 
 /* ---------------- AGENTS (ONE SINGLE FLOATING PILL BAR!) ---------------- */
-function agentStatusKind(agent) {
-  const v = appState.verifiedMcp?.byAgent?.[agent.id];
-  if (agent.linked && v?.ok && v?.configLinked) return "verified";
-  if (agent.linked) return "linked";
-  if (agent.detected) return "detected";
-  return "absent";
-}
-
 function renderAgentBar() {
   const agents = appState.data?.agents || [];
   if (!agents.length) return;
   const agent = agents.find(a => a.id === appState.selectedAgentId) || agents[0];
   appState.selectedAgentId = agent.id;
 
-  const unlinked = agents.filter(a => a.detected && !a.linked).length;
+  const unlinked = agents.filter(a => a.detected && !a.linked && !a.configError).length;
   $("agentCounts").textContent = [
     agents.length + " supported", agents.filter(a => a.detected).length + " detected",
     agents.filter(a => a.linked).length + " linked",
@@ -377,8 +376,9 @@ function renderAgentBar() {
     core ? (core.ok ? `Server ready · ${core.latencyMs} ms` : "Server test failed") : "";
   const v = appState.verifiedMcp.byAgent[agent.id];
   const probing = appState.verifyingAgentId === agent.id;
-  const stClass = agentStatusKind(agent);
+  const stClass = agentState(agent, v);
   const stText = probing ? "Testing configuration…" :
+    agent.configError ? "Config unreadable" :
     !agent.linked ? (agent.detected ? "Detected · not linked" : "Not detected") :
     v?.ok && v.configLinked ? `Config tested · ${v.latencyMs} ms` :
     v ? "Configuration test failed" : "Linked · untested";
@@ -389,6 +389,7 @@ function renderAgentBar() {
       <div>
         <div class="ab-name">${esc(agent.label)}</div>
         <span class="ab-state ${stClass}">${esc(stText)}</span>
+        ${agent.configError ? `<p class="ab-error">${esc(agent.configError)}</p>` : ""}
       </div>
     </div>
     <div class="ab-btns">
@@ -482,7 +483,7 @@ async function loadDetail(id) {
     const detail = await api(`/api/tablets/${encodeURIComponent(id)}?archive=${appState.archiveLimit}`);
     if (req !== detailGeneration || appState.openTabletId !== id) return;
     appState.openDetail = detail;
-    renderTabletSheet();
+    keepFocus(renderTabletSheet);
     $("diptychOverlay").classList.remove("hidden");
   } catch (err) {
     if (req !== detailGeneration || appState.openTabletId !== id) return;
@@ -672,8 +673,9 @@ function renderSearch(query, page = 1, previous = []) {
   })));
   searchTimer = setTimeout(async () => {
     try {
-      const { hits, hasMore } = await api("/api/search?q=" + encodeURIComponent(query.trim()) + "&page=" + page);
+      const { hits, hasMore, unreadable } = await api("/api/search?q=" + encodeURIComponent(query.trim()) + "&page=" + page);
       if (req !== searchGeneration) return;
+      if (page === 1 && unreadable.length) toast(`Not searched, unreadable: ${unreadable.map(u => u.id).join(", ")}`);
       const combined = previous.concat(hits);
       showResults(q, combined, hasMore ? () => renderSearch(query, page + 1, combined) : null);
       if (previous.length && hits.length) list.children[previous.length]?.focus();
@@ -703,7 +705,7 @@ function showResults(q, hits, loadMore) {
         isAgent: true,
         glyph: AGENT_GLYPHS[a.id],
         label: a.label,
-        sub: a.linked ? "Linked" : a.detected ? "Detected" : "Agent",
+        sub: a.configError ? "Config unreadable" : a.linked ? "Linked" : a.detected ? "Detected" : "Agent",
         run: () => { closeModals(); appState.selectedAgentId = a.id; setView("mesh"); },
       });
     }
@@ -780,7 +782,11 @@ async function verifyMcp(agentId) {
     toast(passed ? `${label} · Test passed (${report.latencyMs} ms)` : `${label} · ${report.error || "Configuration unavailable"}`);
   } finally {
     appState.verifyingAgentId = null;
-    if (appState.activeView === "mesh") renderView();
+    if (appState.activeView === "mesh") {
+      renderView();
+      // The button is disabled while testing, which drops its focus.
+      if (agentId && document.activeElement === document.body) $("btnVerifyAgentMcp")?.focus();
+    }
   }
 }
 
@@ -827,9 +833,9 @@ function bindEvents() {
   onAction($("testCore"), "click", () => verifyMcp());
   onAction($("btnLinkAllDetected"), "click", async e => {
     spawnRipple(e.currentTarget);
-    await api("/api/agents/link-all", { method: "POST" });
+    const { errors = [] } = await api("/api/agents/link-all", { method: "POST" });
     appState.verifiedMcp.byAgent = {};
-    toast("Linked all detected");
+    toast(errors.length ? "Not linked · " + errors.map(e => `${e.label}: ${e.error}`).join(" ") : "Linked all detected");
     await refresh({ forceAll: true });
   });
 
@@ -953,6 +959,7 @@ function bindEvents() {
     const title = $("newTitle").value.trim();
     const text = $("newText").value.trim();
     if (!title || !text) return;
+    // The server owns the ID rules, so the console never guesses them.
     const saved = await api("/api/save", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

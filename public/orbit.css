@@ -90,6 +90,7 @@
 
 .absent { --signal: #8d9b93; }
 .detected { --signal: var(--honey); }
+.unreadable { --signal: #ff7a5f; }
 .linked, .verified { --signal: var(--jade); }
 
 .socket::after {

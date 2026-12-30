@@ -18,6 +18,16 @@ import { EntryKind } from "../core/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+/** Converting a wrong type would act on something the caller never named. */
+function checkBody(body: Record<string, unknown>, types: Record<string, "string" | "number" | "boolean">, required: string[] = []): void {
+  for (const [key, type] of Object.entries(types)) {
+    const value = body[key];
+    if (value === undefined ? required.includes(key) : typeof value !== type && !(key === "slot" && value === null)) {
+      throw new Error(`Expected ${key} to be a ${type}.`);
+    }
+  }
+}
+
 function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let raw = "";
@@ -32,7 +42,9 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
     req.on("end", () => {
       if (!raw.trim()) return resolve({});
       try {
-        resolve(JSON.parse(raw) as Record<string, unknown>);
+        const body: unknown = JSON.parse(raw);
+        if (!body || typeof body !== "object" || Array.isArray(body)) return reject(new Error("Expected a JSON object"));
+        resolve(body as Record<string, unknown>);
       } catch {
         reject(new Error("Invalid JSON"));
       }
@@ -74,7 +86,7 @@ export interface UiSessionInfo {
   startedAt: string;
 }
 
-const LOCAL_UI_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/?$/;
+const LOCAL_UI_URL_RE = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/?$/;
 
 function normalizePathForCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -195,6 +207,7 @@ export async function startUiServer(opts: {
   agentEnv?: NodeJS.ProcessEnv;
 }): Promise<UiServerHandle> {
   const host = opts.host || "127.0.0.1";
+  const urlHost = host.includes(":") ? `[${host}]` : host;
   const desiredPort = opts.port ?? 4173;
   const publicDir = path.resolve(__dirname, "../../public");
   const indexHtmlPath = path.join(publicDir, "index.html");
@@ -203,15 +216,16 @@ export async function startUiServer(opts: {
   let verifying = false;
   const server = http.createServer(async (req, res) => {
     try {
-      const authority = `${host}:${req.socket.localPort}`;
-      if (req.headers.host !== authority || (req.headers.origin !== undefined &&
-          req.headers.origin !== `http://${authority}`)) {
+      // Both names lead to this computer. Any other Host means DNS rebinding.
+      const authority = [urlHost, "localhost"].map(name => `${name}:${req.socket.localPort}`)
+        .find(name => name === req.headers.host?.toLowerCase());
+      if (!authority || (req.headers.origin !== undefined && req.headers.origin.toLowerCase() !== `http://${authority}`)) {
         return sendJson(res, 403, { error: "Invalid console origin" });
       }
       res.setHeader("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
       res.setHeader("X-Content-Type-Options", "nosniff");
-      const urlObj = new URL(req.url || "/", `http://${host}`);
+      const urlObj = new URL(req.url || "/", `http://${urlHost}`);
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
 
@@ -259,15 +273,15 @@ export async function startUiServer(opts: {
         const query = urlObj.searchParams.get("q")?.trim();
         if (!query) throw new Error("Missing search query.");
         const page = Number(urlObj.searchParams.get("page") ?? 1);
-        const { hits, hasMore } = await opts.store.searchMemory(query, { page, limit: 20, recordUsage: false });
-        return sendJson(res, 200, { hits, hasMore });
+        const { hits, hasMore, unreadable } = await opts.store.searchMemory(query, { page, limit: 20, recordUsage: false });
+        return sendJson(res, 200, { hits, hasMore, unreadable });
       }
 
       if (method === "GET" && pathname === "/api/state") {
         const activityLimit = Number(urlObj.searchParams.get("activity") || 25);
         if (!Number.isSafeInteger(activityLimit) || activityLimit < 1) throw new Error("Invalid activity limit.");
-        const [tablets, stats, activity, agents] = await Promise.all([
-          opts.store.listTablets(),
+        const [{ tablets, unreadable }, stats, activity, agents] = await Promise.all([
+          opts.store.inspectTablets(),
           opts.store.getStats(),
           opts.store.getActivity(activityLimit + 1),
           inspectAgents(opts.agentHome, opts.agentEnv),
@@ -276,6 +290,7 @@ export async function startUiServer(opts: {
           home: opts.store.rootDir,
           activeCharLimit: MAX_TABLET_ACTIVE_CHARS,
           tablets,
+          unreadable,
           stats,
           activity: activity.slice(0, activityLimit),
           moreActivity: activity.length > activityLimit,
@@ -303,6 +318,10 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/save") {
         const body = await readJsonBody(req);
+        checkBody(body, {
+          tablet: "string", text: "string", kind: "string", agent: "string", title: "string", summary: "string", slot: "number",
+          createOnly: "boolean", requireOpen: "boolean",
+        }, ["tablet", "text"]);
         const resSave = await opts.store.saveEntry({
           coalesceRetry: body.requireOpen === true,
           createOnly: body.createOnly === true,
@@ -313,7 +332,7 @@ export async function startUiServer(opts: {
           agent: String(body.agent || "console"),
           title: typeof body.title === "string" ? body.title : undefined,
           summary: typeof body.summary === "string" ? body.summary : undefined,
-          slot: typeof body.slot === "number" ? body.slot : undefined,
+          slot: body.slot === null || typeof body.slot === "number" ? body.slot : undefined,
         });
         sendJson(res, 200, resSave);
         return;
@@ -321,6 +340,9 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/handoff") {
         const body = await readJsonBody(req);
+        checkBody(body, {
+          tablet: "string", doneId: "string", task: "string", from: "string", to: "string", requireOpen: "boolean",
+        }, body.doneId ? ["tablet"] : ["tablet", "task"]);
         if (typeof body.doneId === "string" && body.doneId) {
           const updated = await opts.store.completeHandoff({
             tablet: String(body.tablet || ""),
@@ -344,6 +366,10 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/tablet/state") {
         const body = await readJsonBody(req);
+        checkBody(body, {
+          id: "string", slot: "number", pinned: "boolean", sealed: "boolean", reheat: "boolean",
+          resolveNext: "string", title: "string", summary: "string",
+        }, ["id"]);
         const id = String(body.id || "");
         const updated = await opts.store.updateTabletState(id, {
           slot: body.slot === null || typeof body.slot === "number" ? body.slot : undefined,
@@ -368,6 +394,7 @@ export async function startUiServer(opts: {
 
       if (method === "POST" && pathname === "/api/agents/toggle") {
         const body = await readJsonBody(req);
+        checkBody(body, { id: "string", enable: "boolean" }, ["id", "enable"]);
         const id = String(body.id || "");
         const enable = Boolean(body.enable);
         const allTargets = getAgentTargets(opts.agentHome, opts.agentEnv);
@@ -385,18 +412,23 @@ export async function startUiServer(opts: {
       if (method === "POST" && pathname === "/api/agents/link-all") {
         const statuses = await inspectAgents(opts.agentHome, opts.agentEnv);
         const targets = getAgentTargets(opts.agentHome, opts.agentEnv);
+        const errors: { id: string; label: string; error: string }[] = [];
         for (const s of statuses) {
-          if (s.detected && !s.linked) {
-            const t = targets.find((x) => x.id === s.id);
-            if (t) await linkAgent(t, opts.cliEntryAbsPath);
+          const t = targets.find((x) => x.id === s.id);
+          if (!t || !s.detected || s.linked) continue;
+          try {
+            await linkAgent(t, opts.cliEntryAbsPath);
+          } catch (error) {
+            errors.push({ id: t.id, label: t.label, error: error instanceof Error ? error.message : String(error) });
           }
         }
-        sendJson(res, 200, { agents: await inspectAgents(opts.agentHome, opts.agentEnv) });
+        sendJson(res, 200, { agents: await inspectAgents(opts.agentHome, opts.agentEnv), errors });
         return;
       }
 
       if (method === "POST" && pathname === "/api/agents/verify") {
         const body = await readJsonBody(req);
+        checkBody(body, { id: "string" });
         const rawId = typeof body.id === "string" ? body.id.trim() : "";
         let agentId: AgentId | undefined;
         if (rawId) {
@@ -439,7 +471,7 @@ export async function startUiServer(opts: {
     actualPort = await listen(0);
   }
 
-  const url = `http://${host}:${actualPort}`;
+  const url = `http://${urlHost}:${actualPort}`;
   await writeUiSession(opts.store.rootDir, {
     url,
     port: actualPort,
