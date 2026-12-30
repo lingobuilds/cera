@@ -3,6 +3,17 @@ import { createOrbit, AGENT_GLYPHS } from "./orbit.js";
 import { renderLedger } from "./ledger.js";
 import { renderTabula } from "./tabula.js";
 
+// `cera ui` opens a private link with the session in the fragment, which is never sent
+// to a server. Keep it for this origin only and drop it from the address bar and history.
+const SESSION_KEY = "cera-session";
+const linked = /^#([a-f0-9]{64})$/.exec(location.hash)?.[1];
+let session = linked ?? "";
+try {
+  if (linked) localStorage.setItem(SESSION_KEY, linked);
+  else session = localStorage.getItem(SESSION_KEY) ?? "";
+} catch { /* Storage can be blocked. The link still works for this tab. */ }
+if (linked) history.replaceState(null, "", location.pathname + location.search);
+
 const appState = {
   data: null,
   activityLimit: 25,
@@ -82,7 +93,7 @@ function onAction(element, eventName, run) {
 async function api(path, opts) {
   const res = await fetch(path, { ...opts, headers: {
     "Content-Type": "application/json",
-    "X-Cera-Session": document.querySelector('meta[name="cera-session"]').content,
+    "X-Cera-Session": session,
   } });
   const json = await res.json();
   if (!res.ok) throw new Error(json.error || "Request failed");

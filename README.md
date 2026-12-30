@@ -76,7 +76,7 @@ cera doctor
 
 *(From source: `git clone https://github.com/lingobuilds/cera.git && cd cera && npm install && npm run build && npm link`, then run `cera init` / `cera ui`.)*
 
-Linked clients launch `cera mcp` over stdio. A separate background service is optional. Run `cera ui` to inspect memory, test configurations or view estimates. Restart an existing MCP session or console after updating its code to load the new version.
+Linked clients launch `cera mcp` over stdio. A separate background service is optional. Run `cera ui` to inspect memory, test configurations or view estimates. The console opens through a private link. If a tab reports a missing session, run `cera ui` again, or `cera ui --no-open` to print the link. Restart an existing MCP session or console after updating its code to load the new version.
 
 ---
 

@@ -12,7 +12,7 @@ import {
   resolveCeraMcpCommand,
   unlinkAgent,
 } from "./integrator/agents.js";
-import { findRunningUiServer, openInBrowser, startUiServer } from "./ui/server.js";
+import { consoleLink, findRunningUiServer, openInBrowser, startUiServer } from "./ui/server.js";
 import { EntryKind } from "./core/types.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -97,7 +97,9 @@ async function launchConsole(opts: {
     if (running) {
       console.log(`cera console is already running at ${running.url}`);
       if (!opts.noOpen) {
-        if (openInBrowser(running.url)) console.log("Opened in your browser.");
+        if (openInBrowser(consoleLink(running))) console.log("Opened in your browser.");
+      } else {
+        console.log(`Private link (do not share): ${consoleLink(running)}`);
       }
       return;
     }
@@ -120,7 +122,9 @@ async function launchConsole(opts: {
 
   console.log(`cera console running at ${handle.url}`);
   if (!opts.noOpen) {
-    openInBrowser(handle.url);
+    openInBrowser(handle.openUrl);
+  } else {
+    console.log(`Private link (do not share): ${handle.openUrl}`);
   }
   console.log(`storage: ${opts.store.rootDir}`);
   console.log(
