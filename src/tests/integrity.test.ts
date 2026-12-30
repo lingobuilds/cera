@@ -1,6 +1,7 @@
 import test from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -177,6 +178,31 @@ test("a slow takeover of a dead lock cannot remove the next owner's lock", async
   });
   await Promise.all([work(), work(), work()]);
   assert.equal(peak, 1);
+});
+
+test("the lock timeout measures stalled ownership, not total queue time", async t => {
+  const lock = path.join(await tempDir(t), "tablet.lock");
+  const read = fs.readFile.bind(fs);
+  let elapsed = 0;
+  const start = Date.now();
+  let step = 0;
+  t.mock.method(performance, "now", () => (elapsed += step));
+  t.mock.method(Date, "now", () => start + elapsed);
+  let handoffs = 3;
+  t.mock.method(fs, "readFile", async (file: string, encoding: BufferEncoding) => {
+    if (file === lock && handoffs > 0) {
+      elapsed += 4000;
+      return `${process.pid}-${start}-deadbee${--handoffs}`;
+    }
+    return read(file, encoding);
+  });
+  assert.equal(await withFileLock(lock, async () => "entered"), "entered");
+  assert.equal(elapsed, 12000);
+  const holder = `${process.pid}-${start}-deadbeef`;
+  await fs.writeFile(lock, holder);
+  step = 9000;
+  await assert.rejects(withFileLock(lock, async () => assert.fail("entered")), /lock timeout/);
+  assert.equal(await read(lock, "utf8"), holder);
 });
 
 test("processes killed while holding the lock never cost another process its write", async t => {

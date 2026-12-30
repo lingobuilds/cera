@@ -200,7 +200,8 @@ export async function withFileLock<T>(
   fn: () => Promise<T>
 ): Promise<T> {
   await fs.mkdir(path.dirname(lockFilePath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  // Time out a stalled lock, not a queue that is still handing ownership to new writers.
+  let lastProgress = performance.now();
   const token = newToken();
   let watched: string | undefined;
   let since = 0;
@@ -208,7 +209,9 @@ export async function withFileLock<T>(
   while (true) {
     const owner = await readLock(lockFilePath);
     if (owner === null && await tryCreate(lockFilePath, token)) break;
-    if (Date.now() > deadline) throw new Error(`cera lock timeout waiting for ${lockFilePath}`);
+    const now = performance.now();
+    if (typeof owner === "string" && owner !== watched && TOKEN_RE.test(owner)) lastProgress = now;
+    if (now - lastProgress > LOCK_TIMEOUT_MS) throw new Error(`cera lock timeout waiting for ${lockFilePath}`);
     if (typeof owner === "string") {
       if (owner !== watched) {
         watched = owner;
